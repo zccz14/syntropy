@@ -1,10 +1,14 @@
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{parse_macro_input, ItemFn, Stmt};
+use syn::{parse_macro_input, ImplItem, Item, ItemFn, ItemImpl, Stmt, TraitItem};
 
 use syntropy_core::ast::{
     guardrail_block_branch_path, hypothesis_block_branch_path, instrument_branches, GuardrailArgs,
     GuardrailBlockInput, HypothesisArgs, HypothesisBlockInput, TrackArgs,
+};
+use syntropy_core::auto::{
+    canonical_fn_name, has_syntropy_skip, has_syntropy_track, impl_scope_name, join_scope,
+    should_auto_instrument_fn,
 };
 
 fn make_touch_stmt(
@@ -46,34 +50,168 @@ fn wrap_expr_with_stmt(stmt: Stmt, body: syn::Expr) -> proc_macro2::TokenStream 
     }
 }
 
+fn instrument_block_for_fn(
+    block: &mut syn::Block,
+    ident: &syn::Ident,
+    explicit_id: Option<&str>,
+    scope: Option<&str>,
+    fn_only: bool,
+) {
+    let fn_name = canonical_fn_name(scope, &ident.to_string());
+    if !fn_only {
+        let mut maker = |branch_path: &str, semantic_hash: u64| {
+            make_touch_stmt(explicit_id, &fn_name, branch_path, semantic_hash)
+        };
+        instrument_branches(block, &mut maker);
+    }
+    let entry_stmt = make_touch_stmt(explicit_id, &fn_name, "fn_entry", 0);
+    block.stmts.insert(0, entry_stmt);
+}
+
+fn instrument_impl(imp: &mut ItemImpl, parent_scope: Option<&str>, fn_only: bool) {
+    if has_syntropy_skip(&imp.attrs) {
+        return;
+    }
+    let impl_scope = join_scope(parent_scope, &impl_scope_name(imp));
+    for item in &mut imp.items {
+        if let ImplItem::Fn(method) = item {
+            if should_auto_instrument_fn(&method.attrs, &method.sig, None) {
+                instrument_block_for_fn(
+                    &mut method.block,
+                    &method.sig.ident,
+                    None,
+                    Some(&impl_scope),
+                    fn_only,
+                );
+            }
+        }
+    }
+}
+
+fn instrument_mod_items(items: &mut [Item], scope: &str, fn_only: bool) {
+    for item in items {
+        match item {
+            Item::Fn(func) => {
+                if should_auto_instrument_fn(&func.attrs, &func.sig, None) {
+                    instrument_block_for_fn(
+                        &mut func.block,
+                        &func.sig.ident,
+                        None,
+                        Some(scope),
+                        fn_only,
+                    );
+                }
+            }
+            Item::Impl(imp) => {
+                if !has_syntropy_track(&imp.attrs) {
+                    instrument_impl(imp, Some(scope), fn_only);
+                }
+            }
+            Item::Trait(tr) => {
+                if has_syntropy_skip(&tr.attrs) {
+                    continue;
+                }
+                let trait_scope = join_scope(Some(scope), &tr.ident.to_string());
+                for t_item in &mut tr.items {
+                    if let TraitItem::Fn(method) = t_item {
+                        if let Some(block) = &mut method.default {
+                            if should_auto_instrument_fn(&method.attrs, &method.sig, None) {
+                                instrument_block_for_fn(
+                                    block,
+                                    &method.sig.ident,
+                                    None,
+                                    Some(&trait_scope),
+                                    fn_only,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Item::Mod(inner) => {
+                if has_syntropy_skip(&inner.attrs) || has_syntropy_track(&inner.attrs) {
+                    continue;
+                }
+                if let Some((_, sub_items)) = &mut inner.content {
+                    let sub_scope = join_scope(Some(scope), &inner.ident.to_string());
+                    instrument_mod_items(sub_items, &sub_scope, fn_only);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[proc_macro_attribute]
 pub fn track(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as TrackArgs);
-    let mut func = parse_macro_input!(item as ItemFn);
+    let parsed_item = parse_macro_input!(item as Item);
 
-    if func.sig.constness.is_some() {
-        return syn::Error::new_spanned(
-            func.sig.constness,
-            "#[syntropy::track] cannot be applied to `const fn`",
+    match parsed_item {
+        Item::Fn(mut func) => {
+            if func.sig.constness.is_some() {
+                return syn::Error::new_spanned(
+                    func.sig.constness,
+                    "#[syntropy::track] cannot be applied to `const fn`",
+                )
+                .to_compile_error()
+                .into();
+            }
+            instrument_block_for_fn(
+                &mut func.block,
+                &func.sig.ident,
+                args.explicit_id.as_deref(),
+                args.scope.as_deref(),
+                args.fn_only,
+            );
+            quote!(#func).into()
+        }
+        Item::Impl(mut imp) => {
+            if args.explicit_id.is_some() {
+                return syn::Error::new_spanned(
+                    imp.impl_token,
+                    "`id = \"...\"` is only supported on individual functions, not `impl` blocks",
+                )
+                .to_compile_error()
+                .into();
+            }
+            instrument_impl(&mut imp, args.scope.as_deref(), args.fn_only);
+            quote!(#imp).into()
+        }
+        Item::Mod(mut item_mod) => {
+            if args.explicit_id.is_some() {
+                return syn::Error::new_spanned(
+                    item_mod.mod_token,
+                    "`id = \"...\"` is only supported on individual functions, not `mod` blocks",
+                )
+                .to_compile_error()
+                .into();
+            }
+            let Some((_, ref mut sub_items)) = item_mod.content else {
+                return syn::Error::new_spanned(
+                    item_mod.mod_token,
+                    "#[syntropy::track] on `mod` requires an inline module `{ ... }`; for out-of-line modules use `syntropy stage` or `syntropy build`",
+                )
+                .to_compile_error()
+                .into();
+            };
+            let mod_scope = join_scope(args.scope.as_deref(), &item_mod.ident.to_string());
+            instrument_mod_items(sub_items, &mod_scope, args.fn_only);
+            quote!(#item_mod).into()
+        }
+        other => syn::Error::new_spanned(
+            other,
+            "#[syntropy::track] can only be applied to `fn`, `impl`, or inline `mod` items",
         )
         .to_compile_error()
-        .into();
+        .into(),
     }
+}
 
-    let fn_name = func.sig.ident.to_string();
-    let explicit = args.explicit_id.as_deref();
-
-    if !args.fn_only {
-        let mut maker = |branch_path: &str, semantic_hash: u64| {
-            make_touch_stmt(explicit, &fn_name, branch_path, semantic_hash)
-        };
-        instrument_branches(&mut func.block, &mut maker);
-    }
-
-    let entry_stmt = make_touch_stmt(explicit, &fn_name, "fn_entry", 0);
-    func.block.stmts.insert(0, entry_stmt);
-
-    quote!(#func).into()
+/// Opts a function, `impl` block, trait, or module out of automatic tracking.
+#[proc_macro_attribute]
+pub fn skip(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    item
 }
 
 #[proc_macro_attribute]

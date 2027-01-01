@@ -8,10 +8,14 @@ use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{
-    Arm, Attribute, Block, Expr, ExprIf, ExprMacro, ExprMatch, ImplItemFn, ItemFn, LitStr, Meta,
-    Pat, Signature, Stmt, Token,
+    Arm, Attribute, Block, Expr, ExprIf, ExprMacro, ExprMatch, ImplItemFn, ItemFn, ItemImpl,
+    ItemMod, ItemTrait, LitStr, Meta, Pat, Signature, Stmt, Token, TraitItemFn,
 };
 
+use crate::auto::{
+    canonical_fn_name, cfg_allows_target_os, has_syntropy_skip, impl_scope_name,
+    should_auto_instrument_fn, syntropy_attr_kind,
+};
 use crate::hash::{
     compute_scoped_probe_id, fnv1a64, format_probe_id, mix_hashes, normalize_path,
     parse_date_utc_unix, parse_ttl_secs,
@@ -22,12 +26,14 @@ use crate::model::{ProbeKind, ProbeSpec};
 pub struct TrackArgs {
     pub fn_only: bool,
     pub explicit_id: Option<String>,
+    pub scope: Option<String>,
 }
 
 impl Parse for TrackArgs {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut fn_only = false;
         let mut explicit_id = None;
+        let mut scope = None;
         while !input.is_empty() {
             let ident: syn::Ident = input.parse()?;
             match ident.to_string().as_str() {
@@ -40,11 +46,18 @@ impl Parse for TrackArgs {
                     }
                     explicit_id = Some(lit.value());
                 }
+                "scope" => {
+                    let _eq: Token![=] = input.parse()?;
+                    let lit: LitStr = input.parse()?;
+                    if !lit.value().trim().is_empty() {
+                        scope = Some(lit.value());
+                    }
+                }
                 other => {
                     return Err(syn::Error::new(
                         ident.span(),
                         format!(
-                            "unknown track option `{other}` (supported: `fn_only`, `id = \"...\"`)"
+                            "unknown track option `{other}` (supported: `fn_only`, `id = \"...\"`, `scope = \"...\"`)"
                         ),
                     ));
                 }
@@ -56,6 +69,7 @@ impl Parse for TrackArgs {
         Ok(Self {
             fn_only,
             explicit_id,
+            scope,
         })
     }
 }
@@ -328,19 +342,6 @@ fn is_syntropy_macro_path(path: &syn::Path) -> Option<&'static str> {
     }
 }
 
-fn is_syntropy_attr_path(path: &syn::Path) -> Option<&'static str> {
-    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-    match segs.as_slice() {
-        [a] if a == "track" => Some("track"),
-        [a, b] if a == "syntropy" && b == "track" => Some("track"),
-        [a] if a == "guardrail" => Some("guardrail"),
-        [a, b] if a == "syntropy" && b == "guardrail" => Some("guardrail"),
-        [a] if a == "hypothesis" => Some("hypothesis"),
-        [a, b] if a == "syntropy" && b == "hypothesis" => Some("hypothesis"),
-        _ => None,
-    }
-}
-
 fn expr_is_syntropy_block_macro(expr: &Expr) -> bool {
     match expr {
         Expr::Macro(ExprMacro { mac, .. }) => is_syntropy_macro_path(&mac.path).is_some(),
@@ -387,9 +388,16 @@ pub struct BranchProbePlan {
 }
 
 pub fn collect_branch_plans(block: &Block) -> Vec<BranchProbePlan> {
+    collect_branch_plans_with_target_os(block, None)
+}
+
+pub fn collect_branch_plans_with_target_os(
+    block: &Block,
+    target_os: Option<&str>,
+) -> Vec<BranchProbePlan> {
     let mut state = BranchState::default();
     let mut out = Vec::new();
-    collect_in_block(block, &mut state, &mut out);
+    collect_in_block(block, target_os, &mut state, &mut out);
     out
 }
 
@@ -473,12 +481,20 @@ impl BranchState {
     }
 }
 
-fn collect_in_block(block: &Block, state: &mut BranchState, out: &mut Vec<BranchProbePlan>) {
+fn collect_in_block(
+    block: &Block,
+    target_os: Option<&str>,
+    state: &mut BranchState,
+    out: &mut Vec<BranchProbePlan>,
+) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Local(local) => {
+                if !cfg_allows_target_os(&local.attrs, target_os) {
+                    continue;
+                }
                 if let Some(init) = &local.init {
-                    collect_in_expr(&init.expr, state, out);
+                    collect_in_expr(&init.expr, target_os, state, out);
                     if let Some((_, diverge)) = &init.diverge {
                         if !expr_is_syntropy_block_macro(diverge) {
                             let (branch_path, semantic_hash, label) =
@@ -490,44 +506,70 @@ fn collect_in_block(block: &Block, state: &mut BranchState, out: &mut Vec<Branch
                                 line: Some(diverge.span().start().line),
                             });
                         }
-                        collect_in_expr(diverge, state, out);
+                        collect_in_expr(diverge, target_os, state, out);
                     }
                 }
             }
-            Stmt::Expr(expr, _) => collect_in_expr(expr, state, out),
+            Stmt::Expr(expr, _) => collect_in_expr(expr, target_os, state, out),
             Stmt::Item(_) | Stmt::Macro(_) => {}
         }
     }
 }
 
-fn collect_in_expr(expr: &Expr, state: &mut BranchState, out: &mut Vec<BranchProbePlan>) {
+fn collect_in_expr(
+    expr: &Expr,
+    target_os: Option<&str>,
+    state: &mut BranchState,
+    out: &mut Vec<BranchProbePlan>,
+) {
     match expr {
-        Expr::If(expr_if) => collect_in_if(expr_if, state, out),
-        Expr::Match(expr_match) => collect_in_match(expr_match, state, out),
-        Expr::Block(b) => collect_in_block(&b.block, state, out),
-        Expr::Loop(l) => collect_in_block(&l.body, state, out),
-        Expr::While(w) => {
-            collect_in_expr(&w.cond, state, out);
-            collect_in_block(&w.body, state, out);
+        Expr::If(expr_if) if cfg_allows_target_os(&expr_if.attrs, target_os) => {
+            collect_in_if(expr_if, target_os, state, out);
         }
-        Expr::ForLoop(f) => {
-            collect_in_expr(&f.expr, state, out);
-            collect_in_block(&f.body, state, out);
+        Expr::Match(expr_match) if cfg_allows_target_os(&expr_match.attrs, target_os) => {
+            collect_in_match(expr_match, target_os, state, out);
         }
-        Expr::Async(a) => collect_in_block(&a.block, state, out),
-        Expr::Unsafe(u) => collect_in_block(&u.block, state, out),
-        Expr::Return(r) => {
+        Expr::Block(b) if cfg_allows_target_os(&b.attrs, target_os) => {
+            collect_in_block(&b.block, target_os, state, out);
+        }
+        Expr::Loop(l) if cfg_allows_target_os(&l.attrs, target_os) => {
+            collect_in_block(&l.body, target_os, state, out);
+        }
+        Expr::While(w) if cfg_allows_target_os(&w.attrs, target_os) => {
+            collect_in_expr(&w.cond, target_os, state, out);
+            collect_in_block(&w.body, target_os, state, out);
+        }
+        Expr::ForLoop(f) if cfg_allows_target_os(&f.attrs, target_os) => {
+            collect_in_expr(&f.expr, target_os, state, out);
+            collect_in_block(&f.body, target_os, state, out);
+        }
+        Expr::Async(a) if cfg_allows_target_os(&a.attrs, target_os) => {
+            collect_in_block(&a.block, target_os, state, out);
+        }
+        Expr::Unsafe(u) if cfg_allows_target_os(&u.attrs, target_os) => {
+            collect_in_block(&u.block, target_os, state, out);
+        }
+        Expr::Return(r) if cfg_allows_target_os(&r.attrs, target_os) => {
             if let Some(e) = &r.expr {
-                collect_in_expr(e, state, out);
+                collect_in_expr(e, target_os, state, out);
             }
         }
-        Expr::Assign(a) => collect_in_expr(&a.right, state, out),
-        Expr::Let(l) => collect_in_expr(&l.expr, state, out),
+        Expr::Assign(a) if cfg_allows_target_os(&a.attrs, target_os) => {
+            collect_in_expr(&a.right, target_os, state, out);
+        }
+        Expr::Let(l) if cfg_allows_target_os(&l.attrs, target_os) => {
+            collect_in_expr(&l.expr, target_os, state, out);
+        }
         _ => {}
     }
 }
 
-fn collect_in_if(expr_if: &ExprIf, state: &mut BranchState, out: &mut Vec<BranchProbePlan>) {
+fn collect_in_if(
+    expr_if: &ExprIf,
+    target_os: Option<&str>,
+    state: &mut BranchState,
+    out: &mut Vec<BranchProbePlan>,
+) {
     if !block_is_syntropy_block_macro_only(&expr_if.then_branch) {
         let (branch_path, semantic_hash, label) = state.alloc_if("then", &expr_if.cond);
         out.push(BranchProbePlan {
@@ -537,11 +579,11 @@ fn collect_in_if(expr_if: &ExprIf, state: &mut BranchState, out: &mut Vec<Branch
             line: Some(expr_if.then_branch.span().start().line),
         });
     }
-    collect_in_block(&expr_if.then_branch, state, out);
+    collect_in_block(&expr_if.then_branch, target_os, state, out);
 
     match &expr_if.else_branch {
         Some((_, else_expr)) => match else_expr.as_ref() {
-            Expr::If(nested_if) => collect_in_if(nested_if, state, out),
+            Expr::If(nested_if) => collect_in_if(nested_if, target_os, state, out),
             Expr::Block(else_block) => {
                 if !block_is_syntropy_block_macro_only(&else_block.block) {
                     let (branch_path, semantic_hash, label) = state.alloc_if("else", &expr_if.cond);
@@ -552,7 +594,7 @@ fn collect_in_if(expr_if: &ExprIf, state: &mut BranchState, out: &mut Vec<Branch
                         line: Some(else_block.span().start().line),
                     });
                 }
-                collect_in_block(&else_block.block, state, out);
+                collect_in_block(&else_block.block, target_os, state, out);
             }
             other => {
                 if !expr_is_syntropy_block_macro(other) {
@@ -564,7 +606,7 @@ fn collect_in_if(expr_if: &ExprIf, state: &mut BranchState, out: &mut Vec<Branch
                         line: Some(other.span().start().line),
                     });
                 }
-                collect_in_expr(other, state, out);
+                collect_in_expr(other, target_os, state, out);
             }
         },
         None => {
@@ -582,11 +624,15 @@ fn collect_in_if(expr_if: &ExprIf, state: &mut BranchState, out: &mut Vec<Branch
 
 fn collect_in_match(
     expr_match: &ExprMatch,
+    target_os: Option<&str>,
     state: &mut BranchState,
     out: &mut Vec<BranchProbePlan>,
 ) {
-    collect_in_expr(&expr_match.expr, state, out);
+    collect_in_expr(&expr_match.expr, target_os, state, out);
     for arm in &expr_match.arms {
+        if !cfg_allows_target_os(&arm.attrs, target_os) {
+            continue;
+        }
         if !expr_is_syntropy_block_macro(&arm.body) {
             let guard_expr = arm.guard.as_ref().map(|(_, g)| g.as_ref());
             for case_pat in flatten_top_or_pats(&arm.pat) {
@@ -600,7 +646,7 @@ fn collect_in_match(
                 });
             }
         }
-        collect_in_expr(&arm.body, state, out);
+        collect_in_expr(&arm.body, target_os, state, out);
     }
 }
 
@@ -791,11 +837,22 @@ where
 }
 
 pub fn scan_file_source(rel_path: &str, source: &str) -> Result<Vec<ProbeSpec>, String> {
+    scan_file_source_with_target_os(rel_path, source, None)
+}
+
+pub fn scan_file_source_with_target_os(
+    rel_path: &str,
+    source: &str,
+    target_os: Option<&str>,
+) -> Result<Vec<ProbeSpec>, String> {
     let file_ast =
         syn::parse_file(source).map_err(|e| format!("failed to parse `{rel_path}`: {e}"))?;
     let mut visitor = FileScanner {
         rel_path: normalize_path(rel_path),
+        target_os: target_os.map(ToString::to_string),
         current_fn: None,
+        scope_stack: Vec::new(),
+        container_track: None,
         probes: Vec::new(),
         errors: Vec::new(),
     };
@@ -808,88 +865,115 @@ pub fn scan_file_source(rel_path: &str, source: &str) -> Result<Vec<ProbeSpec>, 
 
 struct FileScanner {
     rel_path: String,
+    target_os: Option<String>,
     current_fn: Option<String>,
+    scope_stack: Vec<String>,
+    container_track: Option<TrackArgs>,
     probes: Vec<ProbeSpec>,
     errors: Vec<String>,
 }
 
 impl FileScanner {
+    fn current_scope(&self) -> Option<String> {
+        if self.scope_stack.is_empty() {
+            None
+        } else {
+            Some(self.scope_stack.join("::"))
+        }
+    }
+
+    fn parse_track_attr(&mut self, attr: &Attribute, label: &str) -> Option<TrackArgs> {
+        match &attr.meta {
+            Meta::Path(_) => Some(TrackArgs::default()),
+            Meta::List(list) => match syn::parse2::<TrackArgs>(list.tokens.clone()) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    self.errors
+                        .push(format!("{}:{}: {e}", self.rel_path, label));
+                    None
+                }
+            },
+            Meta::NameValue(_) => {
+                self.errors.push(format!(
+                    "{}:{}: invalid #[track] syntax",
+                    self.rel_path, label
+                ));
+                None
+            }
+        }
+    }
+
+    fn emit_track_probes(&mut self, args: &TrackArgs, sig: &Signature, block: &Block) {
+        let ident = sig.ident.to_string();
+        let fn_name = canonical_fn_name(args.scope.as_deref(), &ident);
+        let sig_hash = fn_sig_hash(sig);
+        let line = Some(sig.ident.span().start().line);
+        let explicit = args.explicit_id.as_deref();
+
+        let entry_id = compute_scoped_probe_id(explicit, &self.rel_path, &fn_name, "fn_entry", 0);
+        self.probes.push(ProbeSpec {
+            probe_id: entry_id,
+            probe_hex: format_probe_id(entry_id),
+            kind: ProbeKind::FnEntry,
+            file: self.rel_path.clone(),
+            fn_name: fn_name.clone(),
+            branch_path: "fn_entry".to_string(),
+            explicit_id: args.explicit_id.clone(),
+            label: Some(format!("fn {fn_name}")),
+            ast_hash: sig_hash,
+            line,
+            reason: None,
+            since: None,
+            ttl: None,
+            owner: None,
+        });
+
+        if !args.fn_only {
+            for bp in collect_branch_plans_with_target_os(block, self.target_os.as_deref()) {
+                let id = compute_scoped_probe_id(
+                    explicit,
+                    &self.rel_path,
+                    &fn_name,
+                    &bp.branch_path,
+                    bp.semantic_hash,
+                );
+                self.probes.push(ProbeSpec {
+                    probe_id: id,
+                    probe_hex: format_probe_id(id),
+                    kind: ProbeKind::Branch,
+                    file: self.rel_path.clone(),
+                    fn_name: fn_name.clone(),
+                    branch_path: bp.branch_path,
+                    explicit_id: args.explicit_id.clone(),
+                    label: Some(bp.label),
+                    ast_hash: bp.semantic_hash,
+                    line: bp.line,
+                    reason: None,
+                    since: None,
+                    ttl: None,
+                    owner: None,
+                });
+            }
+        }
+    }
+
     fn inspect_fn(&mut self, attrs: &[Attribute], sig: &Signature, block: &Block) {
         let fn_name = sig.ident.to_string();
         let sig_hash = fn_sig_hash(sig);
         let line = Some(sig.ident.span().start().line);
 
+        let mut had_explicit_syntropy_attr = false;
         for attr in attrs {
-            let Some(kind_name) = is_syntropy_attr_path(attr.path()) else {
+            let Some(kind_name) = syntropy_attr_kind(attr.path()) else {
                 continue;
             };
+            had_explicit_syntropy_attr = true;
             match kind_name {
                 "track" => {
-                    let args = match &attr.meta {
-                        Meta::Path(_) => TrackArgs::default(),
-                        Meta::List(list) => match syn::parse2::<TrackArgs>(list.tokens.clone()) {
-                            Ok(a) => a,
-                            Err(e) => {
-                                self.errors
-                                    .push(format!("{}:{}: {e}", self.rel_path, fn_name));
-                                return;
-                            }
-                        },
-                        Meta::NameValue(_) => {
-                            self.errors.push(format!(
-                                "{}:{}: invalid #[track] syntax",
-                                self.rel_path, fn_name
-                            ));
-                            return;
-                        }
+                    let Some(args) = self.parse_track_attr(attr, &fn_name) else {
+                        return;
                     };
-                    let explicit = args.explicit_id.as_deref();
-                    let entry_id =
-                        compute_scoped_probe_id(explicit, &self.rel_path, &fn_name, "fn_entry", 0);
-                    self.probes.push(ProbeSpec {
-                        probe_id: entry_id,
-                        probe_hex: format_probe_id(entry_id),
-                        kind: ProbeKind::FnEntry,
-                        file: self.rel_path.clone(),
-                        fn_name: fn_name.clone(),
-                        branch_path: "fn_entry".to_string(),
-                        explicit_id: args.explicit_id.clone(),
-                        label: Some(format!("fn {fn_name}")),
-                        ast_hash: sig_hash,
-                        line,
-                        reason: None,
-                        since: None,
-                        ttl: None,
-                        owner: None,
-                    });
-
-                    if !args.fn_only {
-                        for bp in collect_branch_plans(block) {
-                            let id = compute_scoped_probe_id(
-                                explicit,
-                                &self.rel_path,
-                                &fn_name,
-                                &bp.branch_path,
-                                bp.semantic_hash,
-                            );
-                            self.probes.push(ProbeSpec {
-                                probe_id: id,
-                                probe_hex: format_probe_id(id),
-                                kind: ProbeKind::Branch,
-                                file: self.rel_path.clone(),
-                                fn_name: fn_name.clone(),
-                                branch_path: bp.branch_path,
-                                explicit_id: args.explicit_id.clone(),
-                                label: Some(bp.label),
-                                ast_hash: bp.semantic_hash,
-                                line: bp.line,
-                                reason: None,
-                                since: None,
-                                ttl: None,
-                                owner: None,
-                            });
-                        }
-                    }
+                    self.emit_track_probes(&args, sig, block);
                 }
                 "guardrail" => {
                     let args = match &attr.meta {
@@ -978,7 +1062,21 @@ impl FileScanner {
                         owner: args.owner,
                     });
                 }
+                "skip" => {}
                 _ => {}
+            }
+        }
+
+        if !had_explicit_syntropy_attr {
+            if let Some(container_args) = self.container_track.clone() {
+                if should_auto_instrument_fn(attrs, sig, self.target_os.as_deref()) {
+                    let scoped_args = TrackArgs {
+                        fn_only: container_args.fn_only,
+                        explicit_id: None,
+                        scope: self.current_scope(),
+                    };
+                    self.emit_track_probes(&scoped_args, sig, block);
+                }
             }
         }
     }
@@ -1062,17 +1160,102 @@ impl FileScanner {
 }
 
 impl<'ast> Visit<'ast> for FileScanner {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if !cfg_allows_target_os(&node.attrs, self.target_os.as_deref()) {
+            return;
+        }
+        let skipped = has_syntropy_skip(&node.attrs);
+        let prev_track = self.container_track.clone();
+        if skipped {
+            self.container_track = None;
+        } else if let Some(attr) = node
+            .attrs
+            .iter()
+            .find(|a| syntropy_attr_kind(a.path()) == Some("track"))
+        {
+            if let Some(args) = self.parse_track_attr(attr, &node.ident.to_string()) {
+                self.container_track = Some(args);
+            }
+        }
+        self.scope_stack.push(node.ident.to_string());
+        syn::visit::visit_item_mod(self, node);
+        self.scope_stack.pop();
+        self.container_track = prev_track;
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if !cfg_allows_target_os(&node.attrs, self.target_os.as_deref()) {
+            return;
+        }
+        let skipped = has_syntropy_skip(&node.attrs);
+        let prev_track = self.container_track.clone();
+        let impl_name = impl_scope_name(node);
+        if skipped {
+            self.container_track = None;
+        } else if let Some(attr) = node
+            .attrs
+            .iter()
+            .find(|a| syntropy_attr_kind(a.path()) == Some("track"))
+        {
+            if let Some(args) = self.parse_track_attr(attr, &impl_name) {
+                self.container_track = Some(args);
+            }
+        }
+        self.scope_stack.push(impl_name);
+        syn::visit::visit_item_impl(self, node);
+        self.scope_stack.pop();
+        self.container_track = prev_track;
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
+        if !cfg_allows_target_os(&node.attrs, self.target_os.as_deref()) {
+            return;
+        }
+        let prev_track = self.container_track.clone();
+        if has_syntropy_skip(&node.attrs) {
+            self.container_track = None;
+        }
+        self.scope_stack.push(node.ident.to_string());
+        syn::visit::visit_item_trait(self, node);
+        self.scope_stack.pop();
+        self.container_track = prev_track;
+    }
+
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if !cfg_allows_target_os(&node.attrs, self.target_os.as_deref()) {
+            return;
+        }
         self.inspect_fn(&node.attrs, &node.sig, &node.block);
         let prev = self.current_fn.replace(node.sig.ident.to_string());
+        let prev_track = self.container_track.take();
         syn::visit::visit_item_fn(self, node);
+        self.container_track = prev_track;
         self.current_fn = prev;
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+        if !cfg_allows_target_os(&node.attrs, self.target_os.as_deref()) {
+            return;
+        }
         self.inspect_fn(&node.attrs, &node.sig, &node.block);
         let prev = self.current_fn.replace(node.sig.ident.to_string());
+        let prev_track = self.container_track.take();
         syn::visit::visit_impl_item_fn(self, node);
+        self.container_track = prev_track;
+        self.current_fn = prev;
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
+        if !cfg_allows_target_os(&node.attrs, self.target_os.as_deref()) {
+            return;
+        }
+        if let Some(block) = &node.default {
+            self.inspect_fn(&node.attrs, &node.sig, block);
+        }
+        let prev = self.current_fn.replace(node.sig.ident.to_string());
+        let prev_track = self.container_track.take();
+        syn::visit::visit_trait_item_fn(self, node);
+        self.container_track = prev_track;
         self.current_fn = prev;
     }
 

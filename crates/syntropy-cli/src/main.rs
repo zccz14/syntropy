@@ -1,15 +1,18 @@
+mod workspace;
+
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use syntropy_core::ast::scan_file_source;
 use syntropy_core::{
     build_report, Manifest, ProbeKind, ProbeSpec, Report, ReportOptions, Snapshot, SCHEMA_VERSION,
 };
-use walkdir::{DirEntry, WalkDir};
+
+use workspace::{scan_workspace, stage_workspace};
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +37,54 @@ enum Commands {
         out: PathBuf,
         #[arg(long, default_value = "unknown")]
         build_sha: String,
+        /// Auto-instrument all eligible functions across workspace crates that depend on `syntropy`
+        /// (opt-out with `#[syntropy::skip]`).
+        #[arg(long)]
+        all: bool,
+        /// Target OS for `#[cfg(...)]` filtering (e.g. `linux`, `macos`, `windows`).
+        #[arg(long)]
+        target_os: Option<String>,
+    },
+    /// Stage an auto-instrumented shadow copy of a workspace without touching original source files.
+    /// Ideal for CI/CD, `cargo build`, or `cross build` alongside exact-match manifest generation.
+    Stage {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Output directory for the instrumented workspace copy.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional path to emit the 100%-matching probe manifest JSON in the same pass.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        #[arg(long, default_value = "unknown")]
+        build_sha: String,
+        /// Target OS for `#[cfg(...)]` filtering (e.g. `linux`, `macos`, `windows`).
+        #[arg(long)]
+        target_os: Option<String>,
+    },
+    /// One-command whole-workspace auto-instrumented build: stages an instrumented copy,
+    /// runs `cargo build` (or `--cargo cross`) reusing the workspace target cache, and optionally
+    /// writes the matching `syntropy-manifest.json`.
+    Build {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Override stage directory (defaults to `<root>/target/syntropy-stage`).
+        #[arg(long)]
+        stage_dir: Option<PathBuf>,
+        /// Optional path to emit the 100%-matching probe manifest JSON.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        #[arg(long, default_value = "unknown")]
+        build_sha: String,
+        /// Target OS for `#[cfg(...)]` filtering (e.g. `linux`, `macos`, `windows`).
+        #[arg(long)]
+        target_os: Option<String>,
+        /// Build driver command (defaults to `cargo`; can be set to `cross`, `cargo-zigbuild`, etc.).
+        #[arg(long, default_value = "cargo")]
+        cargo: String,
+        /// Arguments forwarded verbatim to `<cargo> build ...` (pass after `--`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cargo_args: Vec<String>,
     },
     /// Aggregate runtime snapshots against a manifest and emit a negentropy report.
     Report {
@@ -80,62 +131,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn should_descend(entry: &DirEntry) -> bool {
-    if !entry.file_type().is_dir() {
-        return true;
-    }
-    let name = entry.file_name().to_string_lossy();
-    !matches!(
-        name.as_ref(),
-        "target" | ".git" | ".worktrees" | "node_modules"
-    )
-}
-
-fn cmd_scan(root: &Path, sub: Option<&Path>, out: &Path, build_sha: &str) -> Result<(), String> {
-    let root_canon = fs::canonicalize(root)
-        .map_err(|e| format!("failed to resolve root `{}`: {e}", root.display()))?;
-    let scan_start = match sub {
-        Some(p) if p.is_absolute() => fs::canonicalize(p)
-            .map_err(|e| format!("failed to resolve path `{}`: {e}", p.display()))?,
-        Some(p) => fs::canonicalize(root_canon.join(p))
-            .map_err(|e| format!("failed to resolve path `{}`: {e}", p.display()))?,
-        None => root_canon.clone(),
-    };
-
-    let mut probes: Vec<ProbeSpec> = Vec::new();
-    let mut files_scanned = 0usize;
-
-    for entry in WalkDir::new(&scan_start)
-        .into_iter()
-        .filter_entry(should_descend)
-    {
-        let entry = entry.map_err(|e| format!("walk error: {e}"))?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&root_canon)
-            .map_err(|e| format!("path `{}` outside root: {e}", path.display()))?;
-        let rel_str = rel.to_string_lossy();
-        let src = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        files_scanned += 1;
-        let file_probes = scan_file_source(&rel_str, &src)?;
-        probes.extend(file_probes);
-    }
-
-    probes.sort_by(|a, b| {
-        a.file
-            .cmp(&b.file)
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.branch_path.cmp(&b.branch_path))
-            .then_with(|| a.probe_id.cmp(&b.probe_id))
-    });
-
+fn write_manifest(out: &Path, build_sha: &str, probes: Vec<ProbeSpec>) -> Result<Manifest, String> {
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         build_sha: build_sha.to_string(),
@@ -152,31 +148,55 @@ fn cmd_scan(root: &Path, sub: Option<&Path>, out: &Path, build_sha: &str) -> Res
     let json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("failed to serialize manifest: {e}"))?;
     fs::write(out, json).map_err(|e| format!("failed to write `{}`: {e}", out.display()))?;
+    Ok(manifest)
+}
 
-    let fn_entries = manifest
-        .probes
+fn count_probe_kinds(probes: &[ProbeSpec]) -> (usize, usize, usize, usize) {
+    let fn_entries = probes
         .iter()
         .filter(|p| p.kind == ProbeKind::FnEntry)
         .count();
-    let branches = manifest
-        .probes
+    let branches = probes
         .iter()
         .filter(|p| p.kind == ProbeKind::Branch)
         .count();
-    let guardrails = manifest
-        .probes
+    let guardrails = probes
         .iter()
         .filter(|p| p.kind == ProbeKind::Guardrail)
         .count();
-    let hypotheses = manifest
-        .probes
+    let hypotheses = probes
         .iter()
         .filter(|p| p.kind == ProbeKind::Hypothesis)
         .count();
+    (fn_entries, branches, guardrails, hypotheses)
+}
+
+fn cmd_scan(
+    root: &Path,
+    sub: Option<&Path>,
+    out: &Path,
+    build_sha: &str,
+    auto_all: bool,
+    target_os: Option<&str>,
+) -> Result<(), String> {
+    let root_canon = fs::canonicalize(root)
+        .map_err(|e| format!("failed to resolve root `{}`: {e}", root.display()))?;
+    let scan_start = match sub {
+        Some(p) if p.is_absolute() => fs::canonicalize(p)
+            .map_err(|e| format!("failed to resolve path `{}`: {e}", p.display()))?,
+        Some(p) => fs::canonicalize(root_canon.join(p))
+            .map_err(|e| format!("failed to resolve path `{}`: {e}", p.display()))?,
+        None => root_canon.clone(),
+    };
+
+    let (files_scanned, probes) = scan_workspace(&root_canon, &scan_start, auto_all, target_os)?;
+    let manifest = write_manifest(out, build_sha, probes)?;
+    let (fn_entries, branches, guardrails, hypotheses) = count_probe_kinds(&manifest.probes);
 
     println!(
-        "scanned {} files -> {} probes (fn_entry={}, branch={}, guardrail={}, hypothesis={}) -> {}",
+        "scanned {} files (mode={}) -> {} probes (fn_entry={}, branch={}, guardrail={}, hypothesis={}) -> {}",
         files_scanned,
+        if auto_all { "all" } else { "explicit" },
         manifest.probes.len(),
         fn_entries,
         branches,
@@ -185,6 +205,77 @@ fn cmd_scan(root: &Path, sub: Option<&Path>, out: &Path, build_sha: &str) -> Res
         out.display()
     );
     Ok(())
+}
+
+fn cmd_stage(
+    root: &Path,
+    out: &Path,
+    manifest_out: Option<&Path>,
+    build_sha: &str,
+    target_os: Option<&str>,
+) -> Result<(), String> {
+    let summary = stage_workspace(root, out, target_os, manifest_out.is_some())?;
+    println!(
+        "staged workspace -> {} (crates=[{}], files={}, fns_instrumented={}, fns_skipped={})",
+        out.display(),
+        summary.crates_instrumented.join(", "),
+        summary.files_instrumented,
+        summary.fns_instrumented,
+        summary.fns_skipped
+    );
+
+    if let Some(m_out) = manifest_out {
+        let manifest = write_manifest(m_out, build_sha, summary.probes)?;
+        let (fn_entries, branches, guardrails, hypotheses) = count_probe_kinds(&manifest.probes);
+        println!(
+            "manifest -> {} ({} probes: fn_entry={}, branch={}, guardrail={}, hypothesis={})",
+            m_out.display(),
+            manifest.probes.len(),
+            fn_entries,
+            branches,
+            guardrails,
+            hypotheses
+        );
+    }
+    Ok(())
+}
+
+fn cmd_build(
+    root: &Path,
+    stage_dir_opt: Option<&Path>,
+    manifest_out: Option<&Path>,
+    build_sha: &str,
+    target_os: Option<&str>,
+    cargo_cmd: &str,
+    cargo_args: &[String],
+) -> Result<ExitCode, String> {
+    let root_canon = fs::canonicalize(root)
+        .map_err(|e| format!("failed to resolve root `{}`: {e}", root.display()))?;
+    let stage_dir = match stage_dir_opt {
+        Some(p) => p.to_path_buf(),
+        None => root_canon.join("target").join("syntropy-stage"),
+    };
+
+    cmd_stage(&root_canon, &stage_dir, manifest_out, build_sha, target_os)?;
+
+    let mut cmd = Command::new(cargo_cmd);
+    cmd.arg("build").args(cargo_args).current_dir(&stage_dir);
+
+    if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+        cmd.env(
+            "CARGO_TARGET_DIR",
+            root_canon.join("target").join("syntropy"),
+        );
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to spawn `{cargo_cmd} build`: {e}"))?;
+    if status.success() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+    }
 }
 
 fn load_manifest_and_snapshots(
@@ -224,13 +315,22 @@ fn load_manifest_and_snapshots(
     Ok((manifest, snapshots))
 }
 
-fn print_report_text(report: &Report) {
+fn write_line_ignore_pipe(out: &mut impl Write, line: &str) -> io::Result<bool> {
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn print_report_text(report: &Report) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
     let s = &report.summary;
-    println!(
+    let header1 = format!(
         "syntropy report (window={}d, snapshots={}, span={}h, sufficient={})",
         report.window_days, s.snapshots_loaded, s.observation_span_hours, s.observation_sufficient
     );
-    println!(
+    let header2 = format!(
         "  total={} live={} dead_candidates={} expired_hypotheses={} guardrails=(triggered={}, silent={})",
         s.total_probes,
         s.live_probes,
@@ -239,11 +339,21 @@ fn print_report_text(report: &Report) {
         s.triggered_guardrails,
         s.silent_guardrails
     );
+    if !write_line_ignore_pipe(&mut stdout, &header1).map_err(|e| e.to_string())?
+        || !write_line_ignore_pipe(&mut stdout, &header2).map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+
     if !report.dead_candidates.is_empty() {
-        println!("\nDead candidates (0 hits in window):");
+        if !write_line_ignore_pipe(&mut stdout, "\nDead candidates (0 hits in window):")
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
         for d in &report.dead_candidates {
             let desc = d.label.as_deref().unwrap_or(d.branch_path.as_str());
-            println!(
+            let line = format!(
                 "  - {}:{} {} [{}] ({})",
                 d.file,
                 d.line.unwrap_or(0),
@@ -251,12 +361,22 @@ fn print_report_text(report: &Report) {
                 desc,
                 d.probe_hex
             );
+            if !write_line_ignore_pipe(&mut stdout, &line).map_err(|e| e.to_string())? {
+                return Ok(());
+            }
         }
     }
     if !report.expired_hypotheses.is_empty() {
-        println!("\nExpired hypotheses (action required: graduate or delete):");
+        if !write_line_ignore_pipe(
+            &mut stdout,
+            "\nExpired hypotheses (action required: graduate or delete):",
+        )
+        .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
         for h in &report.expired_hypotheses {
-            println!(
+            let line = format!(
                 "  - {}:{} {} [since={}, ttl={}, hit={}] reason={}",
                 h.file,
                 h.line.unwrap_or(0),
@@ -266,20 +386,34 @@ fn print_report_text(report: &Report) {
                 h.hit_in_window,
                 h.reason.as_deref().unwrap_or("-")
             );
+            if !write_line_ignore_pipe(&mut stdout, &line).map_err(|e| e.to_string())? {
+                return Ok(());
+            }
         }
     }
     if !report.triggered_guardrails.is_empty() {
-        println!("\nTriggered guardrails (protection fired in production):");
+        if !write_line_ignore_pipe(
+            &mut stdout,
+            "\nTriggered guardrails (protection fired in production):",
+        )
+        .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
         for g in &report.triggered_guardrails {
-            println!(
+            let line = format!(
                 "  - {}:{} {} reason={}",
                 g.file,
                 g.line.unwrap_or(0),
                 g.fn_name,
                 g.reason.as_deref().unwrap_or("-")
             );
+            if !write_line_ignore_pipe(&mut stdout, &line).map_err(|e| e.to_string())? {
+                return Ok(());
+            }
         }
     }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -300,10 +434,52 @@ fn run() -> Result<ExitCode, String> {
             path,
             out,
             build_sha,
+            all,
+            target_os,
         } => {
-            cmd_scan(&root, path.as_deref(), &out, &build_sha)?;
+            cmd_scan(
+                &root,
+                path.as_deref(),
+                &out,
+                &build_sha,
+                all,
+                target_os.as_deref(),
+            )?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Stage {
+            root,
+            out,
+            manifest_out,
+            build_sha,
+            target_os,
+        } => {
+            cmd_stage(
+                &root,
+                &out,
+                manifest_out.as_deref(),
+                &build_sha,
+                target_os.as_deref(),
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Build {
+            root,
+            stage_dir,
+            manifest_out,
+            build_sha,
+            target_os,
+            cargo,
+            cargo_args,
+        } => cmd_build(
+            &root,
+            stage_dir.as_deref(),
+            manifest_out.as_deref(),
+            &build_sha,
+            target_os.as_deref(),
+            &cargo,
+            &cargo_args,
+        ),
         Commands::Report {
             manifest,
             snapshots,
@@ -326,9 +502,10 @@ fn run() -> Result<ExitCode, String> {
                 OutputFormat::Json => {
                     let out = serde_json::to_string_pretty(&report)
                         .map_err(|e| format!("failed to serialize report: {e}"))?;
-                    println!("{out}");
+                    let mut stdout = io::stdout().lock();
+                    let _ = write_line_ignore_pipe(&mut stdout, &out);
                 }
-                OutputFormat::Text => print_report_text(&report),
+                OutputFormat::Text => print_report_text(&report)?,
             }
             Ok(ExitCode::SUCCESS)
         }
