@@ -17,6 +17,17 @@ pub enum ProbeKind {
     Hypothesis,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStatus {
+    Live,
+    Dead,
+    GuardrailTriggered,
+    GuardrailSilent,
+    HypothesisActive,
+    HypothesisExpired,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeSpec {
     pub probe_id: u64,
@@ -115,6 +126,8 @@ pub struct HypothesisStatus {
     pub branch_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
     pub since: String,
     pub ttl: String,
     pub expires_at_unix: u64,
@@ -139,6 +152,49 @@ pub struct GuardrailStatus {
     pub reason: Option<String>,
 }
 
+/// Complete per-probe status view for interactive dashboards and file/function drill-down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeView {
+    pub probe_hex: String,
+    pub kind: ProbeKind,
+    pub status: ProbeStatus,
+    pub file: String,
+    pub fn_name: String,
+    pub branch_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub hit_snapshots: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_unix: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+}
+
+/// Per-file aggregated liveness rollup for treemap / heatmap visualizations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLiveness {
+    pub file: String,
+    pub total_probes: usize,
+    pub live_probes: usize,
+    pub dead_candidates: usize,
+    pub triggered_guardrails: usize,
+    pub silent_guardrails: usize,
+    pub active_hypotheses: usize,
+    pub expired_hypotheses: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportSummary {
     pub total_probes: usize,
@@ -159,6 +215,10 @@ pub struct Report {
     pub generated_at_unix: u64,
     pub window_days: u64,
     pub summary: ReportSummary,
+    #[serde(default)]
+    pub files: Vec<FileLiveness>,
+    #[serde(default)]
+    pub probes: Vec<ProbeView>,
     pub dead_candidates: Vec<DeadCandidate>,
     pub expired_hypotheses: Vec<ExpiredHypothesis>,
     pub active_hypotheses: Vec<HypothesisStatus>,

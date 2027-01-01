@@ -1,3 +1,4 @@
+mod html;
 mod workspace;
 
 use std::fs;
@@ -100,6 +101,9 @@ enum Commands {
         now: Option<u64>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
+        /// Optional output file path (defaults to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Ultimate-Machine-friendly check: exits 0 silently when clean, exits 1 with compact JSON when action is needed.
     Check {
@@ -122,6 +126,7 @@ enum Commands {
 enum OutputFormat {
     Json,
     Text,
+    Html,
 }
 
 fn now_unix() -> u64 {
@@ -487,6 +492,7 @@ fn run() -> Result<ExitCode, String> {
             min_observation_hours,
             now,
             format,
+            out,
         } => {
             let (m, snaps) = load_manifest_and_snapshots(&manifest, &snapshots)?;
             let report = build_report(
@@ -500,12 +506,29 @@ fn run() -> Result<ExitCode, String> {
             )?;
             match format {
                 OutputFormat::Json => {
-                    let out = serde_json::to_string_pretty(&report)
+                    let json = serde_json::to_string_pretty(&report)
                         .map_err(|e| format!("failed to serialize report: {e}"))?;
-                    let mut stdout = io::stdout().lock();
-                    let _ = write_line_ignore_pipe(&mut stdout, &out);
+                    if let Some(out_path) = out {
+                        fs::write(&out_path, json).map_err(|e| {
+                            format!("failed to write `{}`: {e}", out_path.display())
+                        })?;
+                    } else {
+                        let mut stdout = io::stdout().lock();
+                        let _ = write_line_ignore_pipe(&mut stdout, &json);
+                    }
                 }
                 OutputFormat::Text => print_report_text(&report)?,
+                OutputFormat::Html => {
+                    let page = html::render_report_html(&report)?;
+                    if let Some(out_path) = out {
+                        fs::write(&out_path, page).map_err(|e| {
+                            format!("failed to write `{}`: {e}", out_path.display())
+                        })?;
+                    } else {
+                        let mut stdout = io::stdout().lock();
+                        let _ = write_line_ignore_pipe(&mut stdout, &page);
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
