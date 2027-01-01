@@ -12,8 +12,9 @@ name = "syntropy"
 path = "src/main.rs"
 
 [dependencies]
-syntropy-core = { path = "../syntropy-core", version = "0.2.0", features = ["ast"] }
+syntropy-core = { path = "../syntropy-core", version = "0.3.0", features = ["ast"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 walkdir = { workspace = true }
+toml = { workspace = true }
