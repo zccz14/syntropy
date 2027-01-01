@@ -26,58 +26,42 @@ struct Cli {
 enum Commands {
     /// Scan Rust source files and emit a deterministic probe manifest JSON.
     Scan {
-        /// Repository / workspace root directory (paths in manifest are relative to this root).
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// Optional subdirectory or single file under `--root` to scan.
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Output manifest JSON path.
         #[arg(long, default_value = "syntropy-manifest.json")]
         out: PathBuf,
-        /// Build SHA / version tag recorded in the manifest.
         #[arg(long, default_value = "unknown")]
         build_sha: String,
     },
     /// Aggregate runtime snapshots against a manifest and emit a negentropy report.
     Report {
-        /// Manifest JSON produced by `syntropy scan`.
         #[arg(long)]
         manifest: PathBuf,
-        /// Directory containing runtime snapshot JSON files.
         #[arg(long)]
         snapshots: PathBuf,
-        /// Rolling observation window in days.
         #[arg(long, default_value_t = 30)]
         window_days: u64,
-        /// Minimum observation span in hours required before trusting zero-hit results.
         #[arg(long, default_value_t = 0)]
         min_observation_hours: u64,
-        /// Override current Unix timestamp in seconds (useful for deterministic audits/tests).
         #[arg(long)]
         now: Option<u64>,
-        /// Output format.
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
     },
-    /// Ultimate-Machine-friendly check: exits 0 silently when clean, exits 1 with compact JSON when pruning/settlement is needed.
+    /// Ultimate-Machine-friendly check: exits 0 silently when clean, exits 1 with compact JSON when action is needed.
     Check {
-        /// Manifest JSON produced by `syntropy scan`.
         #[arg(long)]
         manifest: PathBuf,
-        /// Directory containing runtime snapshot JSON files.
         #[arg(long)]
         snapshots: PathBuf,
-        /// Rolling observation window in days.
         #[arg(long, default_value_t = 30)]
         window_days: u64,
-        /// Minimum observation span in hours required before failing on dead candidates.
         #[arg(long, default_value_t = 0)]
         min_observation_hours: u64,
-        /// Maximum allowed dead candidates before exiting non-zero.
         #[arg(long, default_value_t = 0)]
         max_dead: usize,
-        /// Override current Unix timestamp in seconds.
         #[arg(long)]
         now: Option<u64>,
     },
@@ -258,12 +242,13 @@ fn print_report_text(report: &Report) {
     if !report.dead_candidates.is_empty() {
         println!("\nDead candidates (0 hits in window):");
         for d in &report.dead_candidates {
+            let desc = d.label.as_deref().unwrap_or(d.branch_path.as_str());
             println!(
                 "  - {}:{} {} [{}] ({})",
                 d.file,
                 d.line.unwrap_or(0),
                 d.fn_name,
-                d.branch_path,
+                desc,
                 d.probe_hex
             );
         }
@@ -366,7 +351,6 @@ fn run() -> Result<ExitCode, String> {
                 },
             )?;
 
-            // Expired hypotheses always require settlement regardless of observation window.
             let dead_tripped =
                 report.summary.observation_sufficient && report.dead_candidates.len() > max_dead;
             let hyp_tripped = !report.expired_hypotheses.is_empty();
@@ -380,12 +364,13 @@ fn run() -> Result<ExitCode, String> {
                 .iter()
                 .take(8)
                 .map(|d| {
+                    let desc = d.label.as_deref().unwrap_or(d.branch_path.as_str());
                     format!(
                         "{}:{} {} [{}]",
                         d.file,
                         d.line.unwrap_or(0),
                         d.fn_name,
-                        d.branch_path
+                        desc
                     )
                 })
                 .collect();

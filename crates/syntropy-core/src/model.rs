@@ -1,18 +1,18 @@
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeKind {
     /// Entry point of a `#[syntropy::track]` function.
     FnEntry,
-    /// Conditional branch (`if`, `else`, `match` arm) inside a `#[syntropy::track]` function.
+    /// Conditional branch (`if`/`else`/`implicit_else`, `match` pattern, or `let ... else`).
     Branch,
-    /// Protected invariant / safety net (`#[syntropy::guardrail]` or `guardrail!`).
+    /// Protected invariant / safety net (`#[syntropy::guardrail]` or `guardrail_block!`).
     /// Zero hits is healthy and MUST NEVER be auto-pruned.
     Guardrail,
-    /// Time-bounded experiment / fallback (`#[syntropy::hypothesis]` or `hypothesis!`).
+    /// Time-bounded experiment / fallback (`#[syntropy::hypothesis]` or `hypothesis_block!`).
     /// Expires at `since + ttl` and forces graduation or deletion.
     Hypothesis,
 }
@@ -25,6 +25,12 @@ pub struct ProbeSpec {
     pub file: String,
     pub fn_name: String,
     pub branch_path: String,
+    /// Optional explicit stable ID pinned by user (`id = "..."`) for cross-file/rename tracking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit_id: Option<String>,
+    /// Human- and agent-readable summary of the condition or pattern (never affects `probe_id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub ast_hash: u64,
     /// Advisory line number from static scan (never part of `probe_id`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,6 +78,10 @@ pub struct DeadCandidate {
     pub fn_name: String,
     pub branch_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
 }
 
@@ -81,6 +91,10 @@ pub struct ExpiredHypothesis {
     pub file: String,
     pub fn_name: String,
     pub branch_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     pub since: String,
@@ -99,6 +113,8 @@ pub struct HypothesisStatus {
     pub file: String,
     pub fn_name: String,
     pub branch_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub since: String,
     pub ttl: String,
     pub expires_at_unix: u64,
@@ -113,6 +129,10 @@ pub struct GuardrailStatus {
     pub file: String,
     pub fn_name: String,
     pub branch_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
