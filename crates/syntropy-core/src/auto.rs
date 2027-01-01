@@ -434,7 +434,7 @@ pub fn auto_instrument_source(
     }
 
     // Apply edits from highest byte offset to lowest so earlier offsets remain valid.
-    collector.edits.sort_by(|a, b| b.offset.cmp(&a.offset));
+    collector.edits.sort_by_key(|a| std::cmp::Reverse(a.offset));
     let mut out = source.to_string();
     let mut last_offset: Option<usize> = None;
     for edit in collector.edits {

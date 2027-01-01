@@ -523,64 +523,42 @@ fn collect_in_expr(
     out: &mut Vec<BranchProbePlan>,
 ) {
     match expr {
-        Expr::If(expr_if) => {
-            if cfg_allows_target_os(&expr_if.attrs, target_os) {
-                collect_in_if(expr_if, target_os, state, out);
+        Expr::If(expr_if) if cfg_allows_target_os(&expr_if.attrs, target_os) => {
+            collect_in_if(expr_if, target_os, state, out);
+        }
+        Expr::Match(expr_match) if cfg_allows_target_os(&expr_match.attrs, target_os) => {
+            collect_in_match(expr_match, target_os, state, out);
+        }
+        Expr::Block(b) if cfg_allows_target_os(&b.attrs, target_os) => {
+            collect_in_block(&b.block, target_os, state, out);
+        }
+        Expr::Loop(l) if cfg_allows_target_os(&l.attrs, target_os) => {
+            collect_in_block(&l.body, target_os, state, out);
+        }
+        Expr::While(w) if cfg_allows_target_os(&w.attrs, target_os) => {
+            collect_in_expr(&w.cond, target_os, state, out);
+            collect_in_block(&w.body, target_os, state, out);
+        }
+        Expr::ForLoop(f) if cfg_allows_target_os(&f.attrs, target_os) => {
+            collect_in_expr(&f.expr, target_os, state, out);
+            collect_in_block(&f.body, target_os, state, out);
+        }
+        Expr::Async(a) if cfg_allows_target_os(&a.attrs, target_os) => {
+            collect_in_block(&a.block, target_os, state, out);
+        }
+        Expr::Unsafe(u) if cfg_allows_target_os(&u.attrs, target_os) => {
+            collect_in_block(&u.block, target_os, state, out);
+        }
+        Expr::Return(r) if cfg_allows_target_os(&r.attrs, target_os) => {
+            if let Some(e) = &r.expr {
+                collect_in_expr(e, target_os, state, out);
             }
         }
-        Expr::Match(expr_match) => {
-            if cfg_allows_target_os(&expr_match.attrs, target_os) {
-                collect_in_match(expr_match, target_os, state, out);
-            }
+        Expr::Assign(a) if cfg_allows_target_os(&a.attrs, target_os) => {
+            collect_in_expr(&a.right, target_os, state, out);
         }
-        Expr::Block(b) => {
-            if cfg_allows_target_os(&b.attrs, target_os) {
-                collect_in_block(&b.block, target_os, state, out);
-            }
-        }
-        Expr::Loop(l) => {
-            if cfg_allows_target_os(&l.attrs, target_os) {
-                collect_in_block(&l.body, target_os, state, out);
-            }
-        }
-        Expr::While(w) => {
-            if cfg_allows_target_os(&w.attrs, target_os) {
-                collect_in_expr(&w.cond, target_os, state, out);
-                collect_in_block(&w.body, target_os, state, out);
-            }
-        }
-        Expr::ForLoop(f) => {
-            if cfg_allows_target_os(&f.attrs, target_os) {
-                collect_in_expr(&f.expr, target_os, state, out);
-                collect_in_block(&f.body, target_os, state, out);
-            }
-        }
-        Expr::Async(a) => {
-            if cfg_allows_target_os(&a.attrs, target_os) {
-                collect_in_block(&a.block, target_os, state, out);
-            }
-        }
-        Expr::Unsafe(u) => {
-            if cfg_allows_target_os(&u.attrs, target_os) {
-                collect_in_block(&u.block, target_os, state, out);
-            }
-        }
-        Expr::Return(r) => {
-            if cfg_allows_target_os(&r.attrs, target_os) {
-                if let Some(e) = &r.expr {
-                    collect_in_expr(e, target_os, state, out);
-                }
-            }
-        }
-        Expr::Assign(a) => {
-            if cfg_allows_target_os(&a.attrs, target_os) {
-                collect_in_expr(&a.right, target_os, state, out);
-            }
-        }
-        Expr::Let(l) => {
-            if cfg_allows_target_os(&l.attrs, target_os) {
-                collect_in_expr(&l.expr, target_os, state, out);
-            }
+        Expr::Let(l) if cfg_allows_target_os(&l.attrs, target_os) => {
+            collect_in_expr(&l.expr, target_os, state, out);
         }
         _ => {}
     }

@@ -137,7 +137,7 @@ pub fn discover_tracked_crates(
         }
     }
 
-    tracked.sort_by(|a, b| a.name.cmp(&b.name));
+    tracked.sort_by_key(|a| a.name.clone());
     Ok(tracked)
 }
 
