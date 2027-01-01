@@ -1,0 +1,17 @@
+[package]
+name = "syntropy"
+description = "Runtime liveness probes, semantic guardrail/hypothesis contracts, and agent-driven code negentropy for Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+syntropy-core = { workspace = true }
+syntropy-rt = { workspace = true }
+syntropy-macros = { workspace = true }
+
+[dev-dependencies]
+syntropy-core = { path = "../syntropy-core", features = ["ast"] }
+serde_json = { workspace = true }

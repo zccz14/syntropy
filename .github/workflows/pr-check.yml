@@ -1,0 +1,34 @@
+name: PR Check
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  pr-check:
+    name: pr-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: End-to-end CLI smoke test
+        run: |
+          set -euo pipefail
+          TMP=$(mktemp -d)
+          cargo run -p syntropy-cli -- scan --root . --path crates/syntropy/examples/demo.rs --out "$TMP/manifest.json"
+          cargo run -p syntropy --example demo -- "$TMP/snaps"
+          cargo run -p syntropy-cli -- report --manifest "$TMP/manifest.json" --snapshots "$TMP/snaps" --now 1799107200 --format text
+          set +e
+          cargo run -p syntropy-cli -- check --manifest "$TMP/manifest.json" --snapshots "$TMP/snaps" --now 1799107200
+          CODE=$?
+          set -e
+          test "$CODE" -eq 1
