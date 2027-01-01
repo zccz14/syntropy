@@ -6,7 +6,7 @@ use crate::model::{
     Report, ReportOptions, ReportSummary, Snapshot, SCHEMA_VERSION,
 };
 
-/// Evaluate a static manifest against collected runtime snapshots.
+/// Evaluate a static manifest against collected runtime snapshots across versions.
 pub fn build_report(
     manifest: &Manifest,
     snapshots: &[Snapshot],
@@ -66,6 +66,8 @@ pub fn build_report(
                         file: probe.file.clone(),
                         fn_name: probe.fn_name.clone(),
                         branch_path: probe.branch_path.clone(),
+                        label: probe.label.clone(),
+                        explicit_id: probe.explicit_id.clone(),
                         line: probe.line,
                     });
                 }
@@ -76,6 +78,8 @@ pub fn build_report(
                     file: probe.file.clone(),
                     fn_name: probe.fn_name.clone(),
                     branch_path: probe.branch_path.clone(),
+                    label: probe.label.clone(),
+                    explicit_id: probe.explicit_id.clone(),
                     line: probe.line,
                     reason: probe.reason.clone(),
                 };
@@ -98,6 +102,8 @@ pub fn build_report(
                         file: probe.file.clone(),
                         fn_name: probe.fn_name.clone(),
                         branch_path: probe.branch_path.clone(),
+                        label: probe.label.clone(),
+                        explicit_id: probe.explicit_id.clone(),
                         line: probe.line,
                         since: since.to_string(),
                         ttl: ttl.to_string(),
@@ -112,6 +118,7 @@ pub fn build_report(
                         file: probe.file.clone(),
                         fn_name: probe.fn_name.clone(),
                         branch_path: probe.branch_path.clone(),
+                        label: probe.label.clone(),
                         since: since.to_string(),
                         ttl: ttl.to_string(),
                         expires_at_unix: expires_at,
@@ -169,6 +176,8 @@ mod tests {
             file: "src/lib.rs".to_string(),
             fn_name: "demo".to_string(),
             branch_path: branch.to_string(),
+            explicit_id: None,
+            label: Some(branch.to_string()),
             ast_hash: 42,
             line: Some(10),
             reason: Some("test".to_string()),
@@ -181,11 +190,11 @@ mod tests {
     #[test]
     fn guardrails_never_enter_dead_candidates_and_hypotheses_expire() {
         let live_fn = mk_probe(ProbeKind::FnEntry, "fn_entry", None, None);
-        let dead_branch = mk_probe(ProbeKind::Branch, "if#0.else", None, None);
-        let silent_guard = mk_probe(ProbeKind::Guardrail, "guardrail#0", None, None);
+        let dead_branch = mk_probe(ProbeKind::Branch, "if:0001:else", None, None);
+        let silent_guard = mk_probe(ProbeKind::Guardrail, "guardrail", None, None);
         let expired_hyp = mk_probe(
             ProbeKind::Hypothesis,
-            "hypothesis#0",
+            "hypothesis",
             Some("2026-11-01"),
             Some("30d"),
         );
@@ -224,7 +233,7 @@ mod tests {
 
         assert!(report.summary.observation_sufficient);
         assert_eq!(report.dead_candidates.len(), 1);
-        assert_eq!(report.dead_candidates[0].branch_path, "if#0.else");
+        assert_eq!(report.dead_candidates[0].branch_path, "if:0001:else");
         assert_eq!(report.silent_guardrails.len(), 1);
         assert_eq!(report.triggered_guardrails.len(), 0);
         assert_eq!(report.expired_hypotheses.len(), 1);

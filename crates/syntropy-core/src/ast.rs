@@ -1,54 +1,69 @@
-//! Shared AST analysis, fingerprinting, and branch traversal for `syntropy-macros` and `syntropy-cli`.
-//!
-//! Both proc-macro instrumentation and static scanning execute the exact same functions here so
-//! that computed `probe_id` values match byte-for-byte.
+//! Shared AST analysis, cross-version semantic probe identity, and fine-grained branch traversal
+//! for `syntropy-macros` and `syntropy-cli`.
 
-use proc_macro2::TokenStream;
+use std::collections::HashMap;
+
 use quote::ToTokens;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{
-    Attribute, Block, Expr, ExprIf, ExprMacro, ExprMatch, ImplItemFn, ItemFn, LitStr, Meta,
-    Signature, Stmt, Token,
+    Arm, Attribute, Block, Expr, ExprIf, ExprMacro, ExprMatch, ImplItemFn, ItemFn, LitStr, Meta,
+    Pat, Signature, Stmt, Token,
 };
 
 use crate::hash::{
-    compute_probe_id, fnv1a64, format_probe_id, normalize_path, parse_date_utc_unix, parse_ttl_secs,
+    compute_scoped_probe_id, fnv1a64, format_probe_id, mix_hashes, normalize_path,
+    parse_date_utc_unix, parse_ttl_secs,
 };
 use crate::model::{ProbeKind, ProbeSpec};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TrackArgs {
     pub fn_only: bool,
+    pub explicit_id: Option<String>,
 }
 
 impl Parse for TrackArgs {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.is_empty() {
-            return Ok(Self { fn_only: false });
-        }
-        let ident: syn::Ident = input.parse()?;
-        if ident == "fn_only" {
-            if !input.is_empty() {
-                return Err(syn::Error::new(
-                    input.span(),
-                    "unexpected tokens after `fn_only`",
-                ));
+        let mut fn_only = false;
+        let mut explicit_id = None;
+        while !input.is_empty() {
+            let ident: syn::Ident = input.parse()?;
+            match ident.to_string().as_str() {
+                "fn_only" => fn_only = true,
+                "id" => {
+                    let _eq: Token![=] = input.parse()?;
+                    let lit: LitStr = input.parse()?;
+                    if lit.value().trim().is_empty() {
+                        return Err(syn::Error::new(lit.span(), "`id` cannot be empty"));
+                    }
+                    explicit_id = Some(lit.value());
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        format!(
+                            "unknown track option `{other}` (supported: `fn_only`, `id = \"...\"`)"
+                        ),
+                    ));
+                }
             }
-            Ok(Self { fn_only: true })
-        } else {
-            Err(syn::Error::new(
-                ident.span(),
-                format!("unknown track option `{ident}` (supported: `fn_only`)"),
-            ))
+            if input.peek(Token![,]) {
+                let _comma: Token![,] = input.parse()?;
+            }
         }
+        Ok(Self {
+            fn_only,
+            explicit_id,
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardrailArgs {
     pub reason: String,
+    pub explicit_id: Option<String>,
 }
 
 impl Parse for GuardrailArgs {
@@ -59,21 +74,44 @@ impl Parse for GuardrailArgs {
                 "guardrail requires `reason = \"...\"`",
             ));
         }
-        // Allow either `guardrail("reason")` or `guardrail(reason = "reason")`
         if input.peek(LitStr) {
             let lit: LitStr = input.parse()?;
             return Ok(Self {
                 reason: lit.value(),
+                explicit_id: None,
             });
         }
-        let ident: syn::Ident = input.parse()?;
-        if ident != "reason" {
-            return Err(syn::Error::new(ident.span(), "expected `reason = \"...\"`"));
+        let mut reason = None;
+        let mut explicit_id = None;
+        while !input.is_empty() {
+            let key: syn::Ident = input.parse()?;
+            let _eq: Token![=] = input.parse()?;
+            let val: LitStr = input.parse()?;
+            match key.to_string().as_str() {
+                "reason" => reason = Some(val.value()),
+                "id" => {
+                    if val.value().trim().is_empty() {
+                        return Err(syn::Error::new(val.span(), "`id` cannot be empty"));
+                    }
+                    explicit_id = Some(val.value());
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!("unknown guardrail option `{other}`"),
+                    ));
+                }
+            }
+            if input.peek(Token![,]) {
+                let _comma: Token![,] = input.parse()?;
+            }
         }
-        let _eq: Token![=] = input.parse()?;
-        let lit: LitStr = input.parse()?;
+        let reason = reason.ok_or_else(|| {
+            syn::Error::new(input.span(), "guardrail requires `reason = \"...\"`")
+        })?;
         Ok(Self {
-            reason: lit.value(),
+            reason,
+            explicit_id,
         })
     }
 }
@@ -84,6 +122,7 @@ pub struct HypothesisArgs {
     pub ttl: String,
     pub reason: Option<String>,
     pub owner: Option<String>,
+    pub explicit_id: Option<String>,
 }
 
 impl Parse for HypothesisArgs {
@@ -92,7 +131,7 @@ impl Parse for HypothesisArgs {
         let mut ttl = None;
         let mut reason = None;
         let mut owner = None;
-
+        let mut explicit_id = None;
         while !input.is_empty() {
             let key: syn::Ident = input.parse()?;
             let _eq: Token![=] = input.parse()?;
@@ -102,12 +141,16 @@ impl Parse for HypothesisArgs {
                 "ttl" => ttl = Some(val.value()),
                 "reason" => reason = Some(val.value()),
                 "owner" => owner = Some(val.value()),
+                "id" => {
+                    if val.value().trim().is_empty() {
+                        return Err(syn::Error::new(val.span(), "`id` cannot be empty"));
+                    }
+                    explicit_id = Some(val.value());
+                }
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
-                        format!(
-                            "unknown hypothesis parameter `{other}` (expected `since`, `ttl`, `reason`, `owner`)"
-                        ),
+                        format!("unknown hypothesis parameter `{other}`"),
                     ));
                 }
             }
@@ -115,56 +158,72 @@ impl Parse for HypothesisArgs {
                 let _comma: Token![,] = input.parse()?;
             }
         }
-
         let since = since.ok_or_else(|| {
             syn::Error::new(input.span(), "hypothesis requires `since = \"YYYY-MM-DD\"`")
         })?;
         let ttl = ttl
             .ok_or_else(|| syn::Error::new(input.span(), "hypothesis requires `ttl = \"30d\"`"))?;
-
         parse_date_utc_unix(&since).map_err(|e| syn::Error::new(input.span(), e))?;
         parse_ttl_secs(&ttl).map_err(|e| syn::Error::new(input.span(), e))?;
-
         Ok(Self {
             since,
             ttl,
             reason,
             owner,
+            explicit_id,
         })
     }
 }
 
-/// Input syntax for expression-level `guardrail!("reason", { body })`.
 #[derive(Debug, Clone)]
 pub struct GuardrailBlockInput {
     pub reason: String,
+    pub explicit_id: Option<String>,
     pub body: Expr,
 }
 
 impl Parse for GuardrailBlockInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let reason = if input.peek(LitStr) {
+        let mut reason = None;
+        let mut explicit_id = None;
+        if input.peek(LitStr) {
             let lit: LitStr = input.parse()?;
-            lit.value()
+            reason = Some(lit.value());
+            let _comma: Token![,] = input.parse()?;
         } else {
-            let key: syn::Ident = input.parse()?;
-            if key != "reason" {
-                return Err(syn::Error::new(
-                    key.span(),
-                    "expected `\"reason\", expr` or `reason = \"...\", expr`",
-                ));
+            while input.peek(syn::Ident) && input.peek2(Token![=]) {
+                let key: syn::Ident = input.parse()?;
+                let _eq: Token![=] = input.parse()?;
+                let val: LitStr = input.parse()?;
+                match key.to_string().as_str() {
+                    "reason" => reason = Some(val.value()),
+                    "id" => {
+                        if val.value().trim().is_empty() {
+                            return Err(syn::Error::new(val.span(), "`id` cannot be empty"));
+                        }
+                        explicit_id = Some(val.value());
+                    }
+                    other => {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            format!("unknown guardrail_block option `{other}`"),
+                        ));
+                    }
+                }
+                let _comma: Token![,] = input.parse()?;
             }
-            let _eq: Token![=] = input.parse()?;
-            let lit: LitStr = input.parse()?;
-            lit.value()
-        };
-        let _comma: Token![,] = input.parse()?;
+        }
         let body: Expr = input.parse()?;
-        Ok(Self { reason, body })
+        let reason = reason
+            .ok_or_else(|| syn::Error::new(input.span(), "guardrail_block! requires reason"))?;
+        Ok(Self {
+            reason,
+            explicit_id,
+            body,
+        })
     }
 }
 
-/// Input syntax for expression-level `hypothesis!(since = "...", ttl = "...", [reason = "..."], { body })`.
 #[derive(Debug, Clone)]
 pub struct HypothesisBlockInput {
     pub args: HypothesisArgs,
@@ -177,7 +236,7 @@ impl Parse for HypothesisBlockInput {
         let mut ttl = None;
         let mut reason = None;
         let mut owner = None;
-
+        let mut explicit_id = None;
         while input.peek(syn::Ident) && input.peek2(Token![=]) {
             let key: syn::Ident = input.parse()?;
             let _eq: Token![=] = input.parse()?;
@@ -187,66 +246,70 @@ impl Parse for HypothesisBlockInput {
                 "ttl" => ttl = Some(val.value()),
                 "reason" => reason = Some(val.value()),
                 "owner" => owner = Some(val.value()),
+                "id" => {
+                    if val.value().trim().is_empty() {
+                        return Err(syn::Error::new(val.span(), "`id` cannot be empty"));
+                    }
+                    explicit_id = Some(val.value());
+                }
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
-                        format!("unknown hypothesis parameter `{other}`"),
+                        format!("unknown hypothesis_block parameter `{other}`"),
                     ));
                 }
             }
             let _comma: Token![,] = input.parse()?;
         }
-
         let body: Expr = input.parse()?;
-        let since = since.ok_or_else(|| {
-            syn::Error::new(
-                input.span(),
-                "hypothesis! requires `since = \"YYYY-MM-DD\"`",
-            )
-        })?;
-        let ttl = ttl
-            .ok_or_else(|| syn::Error::new(input.span(), "hypothesis! requires `ttl = \"30d\"`"))?;
+        let since = since
+            .ok_or_else(|| syn::Error::new(input.span(), "hypothesis_block! requires `since`"))?;
+        let ttl =
+            ttl.ok_or_else(|| syn::Error::new(input.span(), "hypothesis_block! requires `ttl`"))?;
         parse_date_utc_unix(&since).map_err(|e| syn::Error::new(input.span(), e))?;
         parse_ttl_secs(&ttl).map_err(|e| syn::Error::new(input.span(), e))?;
-
         Ok(Self {
             args: HypothesisArgs {
                 since,
                 ttl,
                 reason,
                 owner,
+                explicit_id,
             },
             body,
         })
     }
 }
 
-/// Normalize token stream text by stripping whitespace so formatting never perturbs AST hashes.
-fn canonical_token_hash(tokens: TokenStream) -> u64 {
-    let raw = tokens.to_string();
+pub fn canonical_token_hash<T: ToTokens>(node: &T) -> u64 {
+    let raw = node.to_token_stream().to_string();
     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     fnv1a64(compact.as_bytes())
 }
 
-/// Deterministic AST fingerprint of a function's signature and body (ignoring attributes).
-pub fn fn_ast_hash(sig: &Signature, block: &Block) -> u64 {
-    let mut ts = TokenStream::new();
-    sig.to_tokens(&mut ts);
-    block.to_tokens(&mut ts);
-    canonical_token_hash(ts)
+fn summarize_tokens<T: ToTokens>(node: &T, max_chars: usize) -> String {
+    let raw = node.to_token_stream().to_string();
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut s: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        s.push('…');
+        s
+    }
 }
 
-/// Deterministic AST fingerprint of an expression body (used by `guardrail!` / `hypothesis!`).
-pub fn expr_ast_hash(expr: &Expr) -> u64 {
-    canonical_token_hash(expr.to_token_stream())
+pub fn fn_sig_hash(sig: &Signature) -> u64 {
+    canonical_token_hash(sig)
 }
 
-/// Branch path label for expression-level `guardrail!`.
 pub fn guardrail_block_branch_path(reason: &str) -> String {
     format!("guardrail:{reason}")
 }
 
-/// Branch path label for expression-level `hypothesis!`.
 pub fn hypothesis_block_branch_path(args: &HypothesisArgs) -> String {
     match &args.reason {
         Some(r) => format!("hypothesis:{}:{}:{r}", args.since, args.ttl),
@@ -286,9 +349,6 @@ fn expr_is_syntropy_block_macro(expr: &Expr) -> bool {
     }
 }
 
-/// Returns true if a block consists solely of a `guardrail!` or `hypothesis!` macro invocation.
-/// When true, `#[track]` skips inserting a redundant generic `Branch` probe so the semantic macro
-/// owns that branch exclusively.
 pub fn block_is_syntropy_block_macro_only(block: &Block) -> bool {
     if block.stmts.len() != 1 {
         return false;
@@ -300,13 +360,32 @@ pub fn block_is_syntropy_block_macro_only(block: &Block) -> bool {
     }
 }
 
+pub fn flatten_top_or_pats(pat: &Pat) -> Vec<Pat> {
+    let mut out = Vec::new();
+    flatten_or_inner(pat, &mut out);
+    out
+}
+
+fn flatten_or_inner(pat: &Pat, out: &mut Vec<Pat>) {
+    match pat {
+        Pat::Paren(p) => flatten_or_inner(&p.pat, out),
+        Pat::Or(or) => {
+            for case in &or.cases {
+                flatten_or_inner(case, out);
+            }
+        }
+        other => out.push(other.clone()),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BranchProbePlan {
     pub branch_path: String,
+    pub semantic_hash: u64,
+    pub label: String,
     pub line: Option<usize>,
 }
 
-/// Collect deterministic branch paths inside a tracked function body.
 pub fn collect_branch_plans(block: &Block) -> Vec<BranchProbePlan> {
     let mut state = BranchState::default();
     let mut out = Vec::new();
@@ -314,11 +393,9 @@ pub fn collect_branch_plans(block: &Block) -> Vec<BranchProbePlan> {
     out
 }
 
-/// Instrument a tracked function body in-place using the exact same traversal order as
-/// `collect_branch_plans`.
 pub fn instrument_branches<F>(block: &mut Block, make_stmt: &mut F)
 where
-    F: FnMut(&str) -> Stmt,
+    F: FnMut(&str, u64) -> Stmt,
 {
     let mut state = BranchState::default();
     instrument_in_block(block, &mut state, make_stmt);
@@ -326,8 +403,74 @@ where
 
 #[derive(Default)]
 struct BranchState {
-    if_idx: usize,
-    match_idx: usize,
+    dup_counts: HashMap<(&'static str, u64), usize>,
+}
+
+impl BranchState {
+    fn alloc_if(&mut self, role: &'static str, cond: &Expr) -> (String, u64, String) {
+        let cond_hash = canonical_token_hash(cond);
+        let dup = self.next_dup(role, cond_hash);
+        let branch_path = if dup == 0 {
+            format!("if:{cond_hash:016x}:{role}")
+        } else {
+            format!("if:{cond_hash:016x}:{role}#{dup}")
+        };
+        let label = format!("if {} [{role}]", summarize_tokens(cond, 48));
+        (branch_path, cond_hash, label)
+    }
+
+    fn alloc_match_pat(
+        &mut self,
+        scrutinee: &Expr,
+        pat: &Pat,
+        guard: Option<&Expr>,
+    ) -> (String, u64, String) {
+        let s_hash = canonical_token_hash(scrutinee);
+        let p_hash = canonical_token_hash(pat);
+        let g_hash = guard.map(canonical_token_hash).unwrap_or(0);
+        let key_hash = mix_hashes(s_hash, p_hash, g_hash);
+        let dup = self.next_dup("match", key_hash);
+        let branch_path = if dup == 0 {
+            format!("match:{key_hash:016x}")
+        } else {
+            format!("match:{key_hash:016x}#{dup}")
+        };
+        let guard_suffix = guard
+            .map(|g| format!(" if {}", summarize_tokens(g, 24)))
+            .unwrap_or_default();
+        let label = format!(
+            "match {} => {}{}",
+            summarize_tokens(scrutinee, 24),
+            summarize_tokens(pat, 36),
+            guard_suffix
+        );
+        (branch_path, key_hash, label)
+    }
+
+    fn alloc_let_else(&mut self, pat: &Pat, init: &Expr) -> (String, u64, String) {
+        let p_hash = canonical_token_hash(pat);
+        let i_hash = canonical_token_hash(init);
+        let key_hash = mix_hashes(p_hash, i_hash, 0);
+        let dup = self.next_dup("let_else", key_hash);
+        let branch_path = if dup == 0 {
+            format!("let_else:{key_hash:016x}")
+        } else {
+            format!("let_else:{key_hash:016x}#{dup}")
+        };
+        let label = format!(
+            "let {} = {} else",
+            summarize_tokens(pat, 24),
+            summarize_tokens(init, 32)
+        );
+        (branch_path, key_hash, label)
+    }
+
+    fn next_dup(&mut self, tag: &'static str, hash: u64) -> usize {
+        let entry = self.dup_counts.entry((tag, hash)).or_insert(0);
+        let current = *entry;
+        *entry += 1;
+        current
+    }
 }
 
 fn collect_in_block(block: &Block, state: &mut BranchState, out: &mut Vec<BranchProbePlan>) {
@@ -337,6 +480,16 @@ fn collect_in_block(block: &Block, state: &mut BranchState, out: &mut Vec<Branch
                 if let Some(init) = &local.init {
                     collect_in_expr(&init.expr, state, out);
                     if let Some((_, diverge)) = &init.diverge {
+                        if !expr_is_syntropy_block_macro(diverge) {
+                            let (branch_path, semantic_hash, label) =
+                                state.alloc_let_else(&local.pat, &init.expr);
+                            out.push(BranchProbePlan {
+                                branch_path,
+                                semantic_hash,
+                                label,
+                                line: Some(diverge.span().start().line),
+                            });
+                        }
                         collect_in_expr(diverge, state, out);
                     }
                 }
@@ -375,24 +528,27 @@ fn collect_in_expr(expr: &Expr, state: &mut BranchState, out: &mut Vec<BranchPro
 }
 
 fn collect_in_if(expr_if: &ExprIf, state: &mut BranchState, out: &mut Vec<BranchProbePlan>) {
-    let idx = state.if_idx;
-    state.if_idx += 1;
-
     if !block_is_syntropy_block_macro_only(&expr_if.then_branch) {
+        let (branch_path, semantic_hash, label) = state.alloc_if("then", &expr_if.cond);
         out.push(BranchProbePlan {
-            branch_path: format!("if#{idx}.then"),
+            branch_path,
+            semantic_hash,
+            label,
             line: Some(expr_if.then_branch.span().start().line),
         });
     }
     collect_in_block(&expr_if.then_branch, state, out);
 
-    if let Some((_, else_expr)) = &expr_if.else_branch {
-        match else_expr.as_ref() {
+    match &expr_if.else_branch {
+        Some((_, else_expr)) => match else_expr.as_ref() {
             Expr::If(nested_if) => collect_in_if(nested_if, state, out),
             Expr::Block(else_block) => {
                 if !block_is_syntropy_block_macro_only(&else_block.block) {
+                    let (branch_path, semantic_hash, label) = state.alloc_if("else", &expr_if.cond);
                     out.push(BranchProbePlan {
-                        branch_path: format!("if#{idx}.else"),
+                        branch_path,
+                        semantic_hash,
+                        label,
                         line: Some(else_block.span().start().line),
                     });
                 }
@@ -400,13 +556,26 @@ fn collect_in_if(expr_if: &ExprIf, state: &mut BranchState, out: &mut Vec<Branch
             }
             other => {
                 if !expr_is_syntropy_block_macro(other) {
+                    let (branch_path, semantic_hash, label) = state.alloc_if("else", &expr_if.cond);
                     out.push(BranchProbePlan {
-                        branch_path: format!("if#{idx}.else"),
+                        branch_path,
+                        semantic_hash,
+                        label,
                         line: Some(other.span().start().line),
                     });
                 }
                 collect_in_expr(other, state, out);
             }
+        },
+        None => {
+            let (branch_path, semantic_hash, label) =
+                state.alloc_if("implicit_else", &expr_if.cond);
+            out.push(BranchProbePlan {
+                branch_path,
+                semantic_hash,
+                label,
+                line: Some(expr_if.if_token.span().start().line),
+            });
         }
     }
 }
@@ -416,16 +585,20 @@ fn collect_in_match(
     state: &mut BranchState,
     out: &mut Vec<BranchProbePlan>,
 ) {
-    let idx = state.match_idx;
-    state.match_idx += 1;
-
     collect_in_expr(&expr_match.expr, state, out);
-    for (arm_idx, arm) in expr_match.arms.iter().enumerate() {
+    for arm in &expr_match.arms {
         if !expr_is_syntropy_block_macro(&arm.body) {
-            out.push(BranchProbePlan {
-                branch_path: format!("match#{idx}.arm#{arm_idx}"),
-                line: Some(arm.span().start().line),
-            });
+            let guard_expr = arm.guard.as_ref().map(|(_, g)| g.as_ref());
+            for case_pat in flatten_top_or_pats(&arm.pat) {
+                let (branch_path, semantic_hash, label) =
+                    state.alloc_match_pat(&expr_match.expr, &case_pat, guard_expr);
+                out.push(BranchProbePlan {
+                    branch_path,
+                    semantic_hash,
+                    label,
+                    line: Some(arm.pat.span().start().line),
+                });
+            }
         }
         collect_in_expr(&arm.body, state, out);
     }
@@ -433,7 +606,7 @@ fn collect_in_match(
 
 fn instrument_in_block<F>(block: &mut Block, state: &mut BranchState, make_stmt: &mut F)
 where
-    F: FnMut(&str) -> Stmt,
+    F: FnMut(&str, u64) -> Stmt,
 {
     for stmt in &mut block.stmts {
         match stmt {
@@ -441,7 +614,17 @@ where
                 if let Some(init) = &mut local.init {
                     instrument_in_expr(&mut init.expr, state, make_stmt);
                     if let Some((_, diverge)) = &mut init.diverge {
+                        let skip_diverge = expr_is_syntropy_block_macro(diverge);
+                        let plan = if !skip_diverge {
+                            Some(state.alloc_let_else(&local.pat, &init.expr))
+                        } else {
+                            None
+                        };
                         instrument_in_expr(diverge, state, make_stmt);
+                        if let Some((branch_path, semantic_hash, _)) = plan {
+                            let probe_stmt = make_stmt(&branch_path, semantic_hash);
+                            prepend_stmt_to_expr(diverge, probe_stmt);
+                        }
                     }
                 }
             }
@@ -453,7 +636,7 @@ where
 
 fn instrument_in_expr<F>(expr: &mut Expr, state: &mut BranchState, make_stmt: &mut F)
 where
-    F: FnMut(&str) -> Stmt,
+    F: FnMut(&str, u64) -> Stmt,
 {
     match expr {
         Expr::If(expr_if) => instrument_in_if(expr_if, state, make_stmt),
@@ -481,78 +664,132 @@ where
     }
 }
 
+fn prepend_stmt_to_expr(expr: &mut Expr, probe_stmt: Stmt) {
+    match expr {
+        Expr::Block(b) => {
+            b.block.stmts.insert(0, probe_stmt);
+        }
+        other => {
+            let orig = other.clone();
+            *other = syn::parse_quote!({
+                #probe_stmt
+                #orig
+            });
+        }
+    }
+}
+
 fn instrument_in_if<F>(expr_if: &mut ExprIf, state: &mut BranchState, make_stmt: &mut F)
 where
-    F: FnMut(&str) -> Stmt,
+    F: FnMut(&str, u64) -> Stmt,
 {
-    let idx = state.if_idx;
-    state.if_idx += 1;
-
-    let skip_then = block_is_syntropy_block_macro_only(&expr_if.then_branch);
-    // Recurse into inner expressions before prepending our probe statement so stmt indices stay clean.
+    let then_plan = if !block_is_syntropy_block_macro_only(&expr_if.then_branch) {
+        Some(state.alloc_if("then", &expr_if.cond))
+    } else {
+        None
+    };
     instrument_in_block(&mut expr_if.then_branch, state, make_stmt);
-    if !skip_then {
-        let probe_stmt = make_stmt(&format!("if#{idx}.then"));
+    if let Some((branch_path, semantic_hash, _)) = then_plan {
+        let probe_stmt = make_stmt(&branch_path, semantic_hash);
         expr_if.then_branch.stmts.insert(0, probe_stmt);
     }
 
-    if let Some((_, else_expr)) = &mut expr_if.else_branch {
-        match else_expr.as_mut() {
+    match &mut expr_if.else_branch {
+        Some((_, else_expr)) => match else_expr.as_mut() {
             Expr::If(nested_if) => instrument_in_if(nested_if, state, make_stmt),
             Expr::Block(else_block) => {
-                let skip_else = block_is_syntropy_block_macro_only(&else_block.block);
+                let else_plan = if !block_is_syntropy_block_macro_only(&else_block.block) {
+                    Some(state.alloc_if("else", &expr_if.cond))
+                } else {
+                    None
+                };
                 instrument_in_block(&mut else_block.block, state, make_stmt);
-                if !skip_else {
-                    let probe_stmt = make_stmt(&format!("if#{idx}.else"));
+                if let Some((branch_path, semantic_hash, _)) = else_plan {
+                    let probe_stmt = make_stmt(&branch_path, semantic_hash);
                     else_block.block.stmts.insert(0, probe_stmt);
                 }
             }
             other => {
-                let skip_else = expr_is_syntropy_block_macro(other);
+                let else_plan = if !expr_is_syntropy_block_macro(other) {
+                    Some(state.alloc_if("else", &expr_if.cond))
+                } else {
+                    None
+                };
                 instrument_in_expr(other, state, make_stmt);
-                if !skip_else {
-                    let probe_stmt = make_stmt(&format!("if#{idx}.else"));
-                    let orig = other.clone();
-                    *other = syn::parse_quote!({
-                        #probe_stmt
-                        #orig
-                    });
+                if let Some((branch_path, semantic_hash, _)) = else_plan {
+                    let probe_stmt = make_stmt(&branch_path, semantic_hash);
+                    prepend_stmt_to_expr(other, probe_stmt);
                 }
             }
+        },
+        None => {
+            let (branch_path, semantic_hash, _) = state.alloc_if("implicit_else", &expr_if.cond);
+            let probe_stmt = make_stmt(&branch_path, semantic_hash);
+            let else_block: Expr = syn::parse_quote!({
+                #probe_stmt
+            });
+            expr_if.else_branch =
+                Some((Token![else](expr_if.if_token.span()), Box::new(else_block)));
         }
     }
 }
 
 fn instrument_in_match<F>(expr_match: &mut ExprMatch, state: &mut BranchState, make_stmt: &mut F)
 where
-    F: FnMut(&str) -> Stmt,
+    F: FnMut(&str, u64) -> Stmt,
 {
-    let idx = state.match_idx;
-    state.match_idx += 1;
-
     instrument_in_expr(&mut expr_match.expr, state, make_stmt);
-    for (arm_idx, arm) in expr_match.arms.iter_mut().enumerate() {
+    let scrutinee = (*expr_match.expr).clone();
+
+    let orig_arms = std::mem::take(&mut expr_match.arms);
+    let mut new_arms: Vec<Arm> = Vec::with_capacity(orig_arms.len());
+
+    for mut arm in orig_arms {
         let skip_arm = expr_is_syntropy_block_macro(&arm.body);
+        if skip_arm {
+            instrument_in_expr(&mut arm.body, state, make_stmt);
+            new_arms.push(arm);
+            continue;
+        }
+
+        let guard_expr = arm.guard.as_ref().map(|(_, g)| g.as_ref());
+        let cases = flatten_top_or_pats(&arm.pat);
+        let plans: Vec<(Pat, String, u64)> = cases
+            .into_iter()
+            .map(|case_pat| {
+                let (branch_path, semantic_hash, _) =
+                    state.alloc_match_pat(&scrutinee, &case_pat, guard_expr);
+                (case_pat, branch_path, semantic_hash)
+            })
+            .collect();
+
         instrument_in_expr(&mut arm.body, state, make_stmt);
-        if !skip_arm {
-            let probe_stmt = make_stmt(&format!("match#{idx}.arm#{arm_idx}"));
-            match arm.body.as_mut() {
-                Expr::Block(b) => {
-                    b.block.stmts.insert(0, probe_stmt);
-                }
-                other => {
-                    let orig = other.clone();
-                    *other = syn::parse_quote!({
-                        #probe_stmt
-                        #orig
-                    });
-                }
+
+        if plans.len() == 1 {
+            let (_, branch_path, semantic_hash) = &plans[0];
+            let probe_stmt = make_stmt(branch_path, *semantic_hash);
+            prepend_stmt_to_expr(&mut arm.body, probe_stmt);
+            new_arms.push(arm);
+        } else {
+            for (case_pat, branch_path, semantic_hash) in plans {
+                let mut cloned_body = (*arm.body).clone();
+                let probe_stmt = make_stmt(&branch_path, semantic_hash);
+                prepend_stmt_to_expr(&mut cloned_body, probe_stmt);
+                new_arms.push(Arm {
+                    attrs: arm.attrs.clone(),
+                    pat: case_pat,
+                    guard: arm.guard.clone(),
+                    fat_arrow_token: arm.fat_arrow_token,
+                    body: Box::new(cloned_body),
+                    comma: arm.comma,
+                });
             }
         }
     }
+
+    expr_match.arms = new_arms;
 }
 
-/// Scan a single Rust source file and extract every syntropy probe specification.
 pub fn scan_file_source(rel_path: &str, source: &str) -> Result<Vec<ProbeSpec>, String> {
     let file_ast =
         syn::parse_file(source).map_err(|e| format!("failed to parse `{rel_path}`: {e}"))?;
@@ -579,7 +816,7 @@ struct FileScanner {
 impl FileScanner {
     fn inspect_fn(&mut self, attrs: &[Attribute], sig: &Signature, block: &Block) {
         let fn_name = sig.ident.to_string();
-        let ast_hash = fn_ast_hash(sig, block);
+        let sig_hash = fn_sig_hash(sig);
         let line = Some(sig.ident.span().start().line);
 
         for attr in attrs {
@@ -589,7 +826,7 @@ impl FileScanner {
             match kind_name {
                 "track" => {
                     let args = match &attr.meta {
-                        Meta::Path(_) => TrackArgs { fn_only: false },
+                        Meta::Path(_) => TrackArgs::default(),
                         Meta::List(list) => match syn::parse2::<TrackArgs>(list.tokens.clone()) {
                             Ok(a) => a,
                             Err(e) => {
@@ -606,7 +843,9 @@ impl FileScanner {
                             return;
                         }
                     };
-                    let entry_id = compute_probe_id(&self.rel_path, &fn_name, "fn_entry", ast_hash);
+                    let explicit = args.explicit_id.as_deref();
+                    let entry_id =
+                        compute_scoped_probe_id(explicit, &self.rel_path, &fn_name, "fn_entry", 0);
                     self.probes.push(ProbeSpec {
                         probe_id: entry_id,
                         probe_hex: format_probe_id(entry_id),
@@ -614,7 +853,9 @@ impl FileScanner {
                         file: self.rel_path.clone(),
                         fn_name: fn_name.clone(),
                         branch_path: "fn_entry".to_string(),
-                        ast_hash,
+                        explicit_id: args.explicit_id.clone(),
+                        label: Some(format!("fn {fn_name}")),
+                        ast_hash: sig_hash,
                         line,
                         reason: None,
                         since: None,
@@ -624,11 +865,12 @@ impl FileScanner {
 
                     if !args.fn_only {
                         for bp in collect_branch_plans(block) {
-                            let id = compute_probe_id(
+                            let id = compute_scoped_probe_id(
+                                explicit,
                                 &self.rel_path,
                                 &fn_name,
                                 &bp.branch_path,
-                                ast_hash,
+                                bp.semantic_hash,
                             );
                             self.probes.push(ProbeSpec {
                                 probe_id: id,
@@ -637,7 +879,9 @@ impl FileScanner {
                                 file: self.rel_path.clone(),
                                 fn_name: fn_name.clone(),
                                 branch_path: bp.branch_path,
-                                ast_hash,
+                                explicit_id: args.explicit_id.clone(),
+                                label: Some(bp.label),
+                                ast_hash: bp.semantic_hash,
                                 line: bp.line,
                                 reason: None,
                                 since: None,
@@ -666,7 +910,13 @@ impl FileScanner {
                             return;
                         }
                     };
-                    let id = compute_probe_id(&self.rel_path, &fn_name, "guardrail", ast_hash);
+                    let id = compute_scoped_probe_id(
+                        args.explicit_id.as_deref(),
+                        &self.rel_path,
+                        &fn_name,
+                        "guardrail",
+                        0,
+                    );
                     self.probes.push(ProbeSpec {
                         probe_id: id,
                         probe_hex: format_probe_id(id),
@@ -674,7 +924,9 @@ impl FileScanner {
                         file: self.rel_path.clone(),
                         fn_name: fn_name.clone(),
                         branch_path: "guardrail".to_string(),
-                        ast_hash,
+                        explicit_id: args.explicit_id,
+                        label: Some(format!("guardrail fn {fn_name}")),
+                        ast_hash: sig_hash,
                         line,
                         reason: Some(args.reason),
                         since: None,
@@ -702,7 +954,13 @@ impl FileScanner {
                             return;
                         }
                     };
-                    let id = compute_probe_id(&self.rel_path, &fn_name, "hypothesis", ast_hash);
+                    let id = compute_scoped_probe_id(
+                        args.explicit_id.as_deref(),
+                        &self.rel_path,
+                        &fn_name,
+                        "hypothesis",
+                        0,
+                    );
                     self.probes.push(ProbeSpec {
                         probe_id: id,
                         probe_hex: format_probe_id(id),
@@ -710,7 +968,9 @@ impl FileScanner {
                         file: self.rel_path.clone(),
                         fn_name: fn_name.clone(),
                         branch_path: "hypothesis".to_string(),
-                        ast_hash,
+                        explicit_id: args.explicit_id,
+                        label: Some(format!("hypothesis fn {fn_name}")),
+                        ast_hash: sig_hash,
                         line,
                         reason: args.reason,
                         since: Some(args.since),
@@ -737,17 +997,23 @@ impl FileScanner {
             "guardrail" => match syn::parse2::<GuardrailBlockInput>(mac.tokens.clone()) {
                 Ok(parsed) => {
                     let branch_path = guardrail_block_branch_path(&parsed.reason);
-                    let ast_hash = expr_ast_hash(&parsed.body);
-                    // Function-like proc-macros cannot see enclosing fn name; key uses "".
-                    let id = compute_probe_id(&self.rel_path, "", &branch_path, ast_hash);
+                    let id = compute_scoped_probe_id(
+                        parsed.explicit_id.as_deref(),
+                        &self.rel_path,
+                        "",
+                        &branch_path,
+                        0,
+                    );
                     self.probes.push(ProbeSpec {
                         probe_id: id,
                         probe_hex: format_probe_id(id),
                         kind: ProbeKind::Guardrail,
                         file: self.rel_path.clone(),
                         fn_name: display_fn,
-                        branch_path,
-                        ast_hash,
+                        branch_path: branch_path.clone(),
+                        explicit_id: parsed.explicit_id,
+                        label: Some(branch_path),
+                        ast_hash: canonical_token_hash(&parsed.body),
                         line,
                         reason: Some(parsed.reason),
                         since: None,
@@ -757,21 +1023,28 @@ impl FileScanner {
                 }
                 Err(e) => self
                     .errors
-                    .push(format!("{}: guardrail!: {e}", self.rel_path)),
+                    .push(format!("{}: guardrail_block!: {e}", self.rel_path)),
             },
             "hypothesis" => match syn::parse2::<HypothesisBlockInput>(mac.tokens.clone()) {
                 Ok(parsed) => {
                     let branch_path = hypothesis_block_branch_path(&parsed.args);
-                    let ast_hash = expr_ast_hash(&parsed.body);
-                    let id = compute_probe_id(&self.rel_path, "", &branch_path, ast_hash);
+                    let id = compute_scoped_probe_id(
+                        parsed.args.explicit_id.as_deref(),
+                        &self.rel_path,
+                        "",
+                        &branch_path,
+                        0,
+                    );
                     self.probes.push(ProbeSpec {
                         probe_id: id,
                         probe_hex: format_probe_id(id),
                         kind: ProbeKind::Hypothesis,
                         file: self.rel_path.clone(),
                         fn_name: display_fn,
-                        branch_path,
-                        ast_hash,
+                        branch_path: branch_path.clone(),
+                        explicit_id: parsed.args.explicit_id,
+                        label: Some(branch_path),
+                        ast_hash: canonical_token_hash(&parsed.body),
                         line,
                         reason: parsed.args.reason,
                         since: Some(parsed.args.since),
@@ -781,7 +1054,7 @@ impl FileScanner {
                 }
                 Err(e) => self
                     .errors
-                    .push(format!("{}: hypothesis!: {e}", self.rel_path)),
+                    .push(format!("{}: hypothesis_block!: {e}", self.rel_path)),
             },
             _ => {}
         }

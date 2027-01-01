@@ -1,11 +1,4 @@
 //! Production-grade single-bit latch runtime for `syntropy`.
-//!
-//! Hot path design:
-//! - Every probe site holds a local `static AtomicU32` (`seen_epoch`).
-//! - On entry, we perform two `Ordering::Relaxed` loads (`CURRENT_EPOCH` and `seen_epoch`).
-//! - Once a probe is hit in the current epoch, `seen_epoch == cur` holds until epoch rotation.
-//!   No write instructions execute on the hot path, keeping the cache line permanently in MESI
-//!   Shared state across all CPU cores with zero false-sharing bounce and ~100% branch prediction.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,10 +15,11 @@ static CURRENT_EPOCH: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeKey {
+    pub explicit_id: Option<&'static str>,
     pub file: &'static str,
     pub fn_name: &'static str,
     pub branch_path: &'static str,
-    pub ast_hash: u64,
+    pub semantic_hash: u64,
 }
 
 struct Registry {
@@ -51,8 +45,6 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Hot-path liveness touch. Compiles to two Relaxed loads and a predicted-not-taken branch
-/// once hit in the current observation epoch.
 #[inline(always)]
 pub fn touch<F>(seen: &AtomicU32, key_fn: F)
 where
@@ -71,20 +63,23 @@ where
     F: FnOnce() -> ProbeKey,
 {
     let key = key_fn();
-    let probe_id =
-        syntropy_core::compute_probe_id(key.file, key.fn_name, key.branch_path, key.ast_hash);
+    let probe_id = syntropy_core::compute_scoped_probe_id(
+        key.explicit_id,
+        key.file,
+        key.fn_name,
+        key.branch_path,
+        key.semantic_hash,
+    );
 
     let mut reg = match registry().lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    // Read epoch under lock so a concurrent rotation never drops this hit.
     let cur = CURRENT_EPOCH.load(Ordering::Acquire);
     reg.hits.insert(probe_id);
     seen.store(cur, Ordering::Relaxed);
 }
 
-/// Inspect the current window snapshot without rotating the epoch.
 pub fn snapshot_peek(build_sha: &str) -> Snapshot {
     let reg = match registry().lock() {
         Ok(g) => g,
@@ -100,14 +95,12 @@ pub fn snapshot_peek(build_sha: &str) -> Snapshot {
     }
 }
 
-/// Advance the global observation epoch and drain the completed window into a `Snapshot`.
 pub fn rotate_and_snapshot(build_sha: &str) -> Snapshot {
     let mut reg = match registry().lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
     let prev_epoch = CURRENT_EPOCH.fetch_add(1, Ordering::AcqRel);
-    // Avoid wrapping back to 0, which is the uninitialized latch sentinel.
     if prev_epoch == u32::MAX - 1 {
         CURRENT_EPOCH.store(1, Ordering::Release);
     }
@@ -127,7 +120,6 @@ pub fn rotate_and_snapshot(build_sha: &str) -> Snapshot {
     }
 }
 
-/// Atomically write a `Snapshot` as JSON into `dir`.
 pub fn write_snapshot(dir: &Path, snapshot: &Snapshot) -> std::io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let pid = std::process::id();
@@ -147,7 +139,6 @@ pub fn write_snapshot(dir: &Path, snapshot: &Snapshot) -> std::io::Result<PathBu
     Ok(final_path)
 }
 
-/// Rotate the current epoch and atomically persist the snapshot to `dir`.
 pub fn flush_to_dir(dir: &Path, build_sha: &str) -> std::io::Result<PathBuf> {
     let snap = rotate_and_snapshot(build_sha);
     write_snapshot(dir, &snap)
@@ -160,7 +151,6 @@ pub struct FlusherConfig {
     pub interval: Duration,
 }
 
-/// Background periodic flusher. Dropping the guard performs one final flush before exit.
 pub struct FlushGuard {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -225,10 +215,11 @@ mod tests {
             threads.push(thread::spawn(|| {
                 for _ in 0..10_000 {
                     touch(&LATCH, || ProbeKey {
+                        explicit_id: None,
                         file: "src/lib.rs",
                         fn_name: "hot",
                         branch_path: "fn_entry",
-                        ast_hash: 99,
+                        semantic_hash: 0,
                     });
                 }
             }));
@@ -237,20 +228,19 @@ mod tests {
             t.join().unwrap();
         }
 
-        let expected = syntropy_core::compute_probe_id("src/lib.rs", "hot", "fn_entry", 99);
+        let expected = syntropy_core::compute_probe_id("src/lib.rs", "hot", "fn_entry", 0);
         let snap1 = rotate_and_snapshot("sha1");
         assert!(snap1.active_probe_ids.contains(&expected));
 
-        // After rotation without touching again, probe is absent.
         let snap2 = rotate_and_snapshot("sha1");
         assert!(!snap2.active_probe_ids.contains(&expected));
 
-        // Touching again re-activates under the new epoch.
         touch(&LATCH, || ProbeKey {
+            explicit_id: None,
             file: "src/lib.rs",
             fn_name: "hot",
             branch_path: "fn_entry",
-            ast_hash: 99,
+            semantic_hash: 0,
         });
         let snap3 = rotate_and_snapshot("sha1");
         assert!(snap3.active_probe_ids.contains(&expected));

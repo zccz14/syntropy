@@ -1,4 +1,4 @@
-//! Deterministic probe identity and lightweight time/TTL parsers (zero external date crates).
+//! Deterministic cross-version probe identity and lightweight time/TTL parsers.
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
@@ -23,6 +23,16 @@ fn fnv_feed(mut hash: u64, bytes: &[u8]) -> u64 {
     hash.wrapping_mul(FNV_PRIME)
 }
 
+/// Mix three 64-bit hashes into one order-sensitive 64-bit hash.
+#[inline]
+pub fn mix_hashes(a: u64, b: u64, c: u64) -> u64 {
+    let mut h = FNV_OFFSET_BASIS;
+    h = fnv_feed(h, &a.to_le_bytes());
+    h = fnv_feed(h, &b.to_le_bytes());
+    h = fnv_feed(h, &c.to_le_bytes());
+    h
+}
+
 /// Normalize a source file path so `file!()` and filesystem walks produce identical strings.
 pub fn normalize_path(path: &str) -> String {
     let replaced = path.replace('\\', "/");
@@ -30,15 +40,38 @@ pub fn normalize_path(path: &str) -> String {
     trimmed.to_string()
 }
 
-/// Compute the deterministic 64-bit probe ID shared between proc-macros and static AST scanning.
-pub fn compute_probe_id(file: &str, fn_name: &str, branch_path: &str, ast_hash: u64) -> u64 {
-    let norm_file = normalize_path(file);
+/// Build the canonical probe scope:
+/// - If an explicit `id` is provided, scope is `id:<explicit_id>` (survives file moves & renames).
+/// - Otherwise scope is `<normalized_file>::<fn_name>` (survives edits elsewhere in the file/function).
+pub fn probe_scope(explicit_id: Option<&str>, file: &str, fn_name: &str) -> String {
+    if let Some(id) = explicit_id {
+        format!("id:{id}")
+    } else if fn_name.is_empty() {
+        format!("{}::<block>", normalize_path(file))
+    } else {
+        format!("{}::{fn_name}", normalize_path(file))
+    }
+}
+
+/// Compute a deterministic 64-bit probe ID from scope, semantic branch path, and local semantic hash.
+pub fn compute_scoped_probe_id(
+    explicit_id: Option<&str>,
+    file: &str,
+    fn_name: &str,
+    branch_path: &str,
+    semantic_hash: u64,
+) -> u64 {
+    let scope = probe_scope(explicit_id, file, fn_name);
     let mut h = FNV_OFFSET_BASIS;
-    h = fnv_feed(h, norm_file.as_bytes());
-    h = fnv_feed(h, fn_name.as_bytes());
+    h = fnv_feed(h, scope.as_bytes());
     h = fnv_feed(h, branch_path.as_bytes());
-    h = fnv_feed(h, &ast_hash.to_le_bytes());
+    h = fnv_feed(h, &semantic_hash.to_le_bytes());
     h
+}
+
+/// Backwards-compatible helper without explicit ID.
+pub fn compute_probe_id(file: &str, fn_name: &str, branch_path: &str, semantic_hash: u64) -> u64 {
+    compute_scoped_probe_id(None, file, fn_name, branch_path, semantic_hash)
 }
 
 /// Format a probe ID as 16-char lowercase hex.
@@ -104,7 +137,6 @@ pub fn parse_date_utc_unix(input: &str) -> Result<u64, String> {
     Ok((days as u64) * 86_400)
 }
 
-/// Howard Hinnant's civil-from-days inverse algorithm (Gregorian calendar).
 fn days_from_civil(year: i64, month: u32, day: u32) -> Result<i64, String> {
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -140,6 +172,20 @@ mod tests {
     fn normalizes_windows_and_relative_paths() {
         assert_eq!(normalize_path("./src\\main.rs"), "src/main.rs");
         assert_eq!(normalize_path("crates/a/src/lib.rs"), "crates/a/src/lib.rs");
+    }
+
+    #[test]
+    fn explicit_id_survives_file_move_and_fn_rename() {
+        let a =
+            compute_scoped_probe_id(Some("orders.route"), "src/old.rs", "old_fn", "fn_entry", 0);
+        let b = compute_scoped_probe_id(
+            Some("orders.route"),
+            "src/new/mod.rs",
+            "new_fn",
+            "fn_entry",
+            0,
+        );
+        assert_eq!(a, b);
     }
 
     #[test]

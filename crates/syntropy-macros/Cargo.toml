@@ -11,7 +11,7 @@ repository.workspace = true
 proc-macro = true
 
 [dependencies]
-syntropy-core = { path = "../syntropy-core", version = "0.1.0", features = ["ast"] }
+syntropy-core = { path = "../syntropy-core", version = "0.2.0", features = ["ast"] }
 syn = { workspace = true }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
